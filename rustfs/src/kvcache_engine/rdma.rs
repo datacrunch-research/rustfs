@@ -15,18 +15,24 @@
 //! Moving entry data over RDMA (NIXL) between the owner and the client.
 //!
 //! The owner always initiates: it pushes a read entry into the client's
-//! buffer with RDMA writes and pulls a written value from the client's buffer
-//! with RDMA reads, in staging-chunk pieces at increasing offsets, so data
-//! crosses the network once even when another node received the request.
+//! buffer with RDMA writes, several staging chunks at a time, and pulls a
+//! written value from the client's buffer with RDMA reads, in staging-chunk
+//! pieces at increasing offsets, so data crosses the network once even when
+//! another node received the request.
 
 use std::time::Duration;
 
+use futures::StreamExt;
 use rustfs_bucket_engine::{EngineError, EngineResult, RdmaTransfer};
 
 use crate::bucket_engine::rdma::{server, token};
 
 /// How long to wait for a free staging chunk before giving up.
 const STAGING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Staging chunks one read keeps in flight, so copying the next chunk and
+/// the RDMA writes of earlier ones overlap instead of running one by one.
+const PUSH_CHUNKS_IN_FLIGHT: usize = 4;
 
 fn transport_error(err: impl std::fmt::Display) -> EngineError {
     EngineError::Unavailable(format!("RDMA transfer failed: {err}"))
@@ -44,15 +50,25 @@ pub(super) async fn push(key: &str, transfer: &RdmaTransfer, value: &[u8]) -> En
         )));
     }
     let chunk_bytes = server.chunk_bytes().max(1);
-    let mut moved = 0u64;
-    for piece in value.chunks(chunk_bytes) {
+    let (server, token) = (&server, &token);
+    // Each write holds one staging chunk and never waits for another, so
+    // reads that compete for the pool cannot deadlock each other.
+    // The stream yields chunk offsets, not slices: a closure taking a borrowed
+    // slice makes the future fail the `Send` check of the engine trait.
+    let mut writes = futures::stream::iter((0..value.len()).step_by(chunk_bytes).map(|start| async move {
+        let piece = &value[start..value.len().min(start + chunk_bytes)];
         let mut chunk = server.reserve(STAGING_TIMEOUT).await.map_err(transport_error)?;
         chunk.append(piece).map_err(transport_error)?;
         let (written, _chunk) = server
-            .write_to_client_owned(key, &token, moved, chunk)
+            .write_to_client_owned(key, token, start as u64, chunk)
             .await
             .map_err(transport_error)?;
-        moved += written;
+        Ok::<u64, EngineError>(written)
+    }))
+    .buffer_unordered(PUSH_CHUNKS_IN_FLIGHT);
+    let mut moved = 0u64;
+    while let Some(written) = writes.next().await {
+        moved += written?;
     }
     Ok(moved)
 }

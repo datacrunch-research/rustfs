@@ -96,6 +96,14 @@ impl Value {
     }
 }
 
+/// Lets a reader hand the read buffer on (for example as `Bytes`) without
+/// copying it.
+impl AsRef<[u8]> for Value {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutOutcome {
     Written,

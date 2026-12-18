@@ -294,7 +294,7 @@ impl KvCacheEngine {
         tokio::task::spawn_blocking(move || {
             let info = state.store.head(&key).ok_or(EngineError::NotFound)?;
             let value = state.store.get(&key).map_err(store_error)?.ok_or(EngineError::NotFound)?;
-            Ok((object_info(&key, &info), Bytes::copy_from_slice(value.as_slice())))
+            Ok((object_info(&key, &info), Bytes::from_owner(value)))
         })
         .await
         .map_err(join_error)?
