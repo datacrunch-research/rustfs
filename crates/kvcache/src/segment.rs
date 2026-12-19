@@ -17,6 +17,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::aligned::{AlignedBuf, BLOCK_SIZE, round_up};
 use crate::error::{KvError, KvResult};
@@ -110,7 +111,7 @@ fn preallocate(file: &File, len: u64) -> std::io::Result<()> {
 pub struct SegmentFile {
     id: SegmentId,
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
 }
 
 impl SegmentFile {
@@ -119,8 +120,20 @@ impl SegmentFile {
         Ok(Self {
             id,
             path: path.to_owned(),
-            file,
+            file: Arc::new(file),
         })
+    }
+
+    /// The open file, for a reader that reads values itself (see
+    /// [`crate::ValueLocation`]); opened with `O_DIRECT` when the store uses
+    /// direct I/O.
+    pub fn file(&self) -> &Arc<File> {
+        &self.file
+    }
+
+    /// Byte offset in the file of the value of the entry at `offset`.
+    pub fn value_offset(offset: u64) -> u64 {
+        offset + BLOCK
     }
 
     pub fn id(&self) -> SegmentId {

@@ -30,6 +30,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+use futures::StreamExt;
 use parking_lot::RwLock;
 use rustfs_bucket_engine::{
     BucketContext, BucketEngine, BucketEngineBinding, BucketFeature, ByteRange, CustomOperationSpec, CustomRequest,
@@ -47,6 +49,8 @@ use batch::{
     MAX_WRITE_REQUEST_BYTES, PEER_CONTAINS, PEER_GET_BATCH, PEER_PUT_BATCH, PLACEMENT_HASH, PLACEMENT_VIEW, PREFIX_QUERY,
     PeerKeys, PeerWrite, PlacementReply, PrefixQueryReply, ValuesHeader, WriteHeader, WriteItem, WriteReply, WriteResult,
 };
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+use batch::{PEER_GET_BATCH_RDMA, PEER_PUT_BATCH_RDMA, PeerRdmaKeys, PeerRdmaWrite, Slot};
 use config::{CONFIG_VERSION, KvCacheConfig};
 use wire::{EntryHeader, KeyRequest, ListReply, ListRequest, PEER_DELETE, PEER_GET, PEER_HEAD, PEER_LIST, PEER_PUT};
 #[cfg(all(feature = "nixl", target_os = "linux"))]
@@ -61,6 +65,15 @@ const PEER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest value pulled from a client over RDMA (the inline PUT limit).
 #[cfg(all(feature = "nixl", target_os = "linux"))]
 const MAX_RDMA_VALUE_BYTES: u64 = 256 << 20;
+
+/// Keys one owner moves at once for an RDMA batch; each push or pull also
+/// keeps its own staging chunks in flight.
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+const RDMA_BATCH_KEYS_IN_FLIGHT: usize = 8;
+
+/// Response header with the bytes an RDMA batch moved.
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+const RDMA_BYTES_RESPONSE_HEADER: &str = "x-rustfs-engine-rdma-bytes";
 
 const EVENT_KV_CACHE_MAINTENANCE: &str = "kv_cache_maintenance";
 const LOG_COMPONENT_APP: &str = "app";
@@ -166,6 +179,9 @@ struct Grouped {
 struct BucketStore {
     store: Arc<KvStore>,
     maintenance: CancellationToken,
+    /// Whether the segment files are opened with `O_DIRECT`.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    direct_io: bool,
 }
 
 impl Drop for BucketStore {
@@ -538,6 +554,216 @@ impl KvCacheEngine {
         Ok(results)
     }
 
+    /// Pushes `key`'s whole value from this node's store into the client's
+    /// buffer at `offset`: straight from disk into RDMA-registered memory
+    /// when io_uring is available, else through the store's read. A value
+    /// larger than `capacity` is refused before anything moves.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn push_local(
+        &self,
+        bucket: &BucketContext,
+        client: &rdma::Client,
+        key: &str,
+        offset: u64,
+        capacity: Option<u64>,
+    ) -> EngineResult<(EngineObjectInfo, u64)> {
+        let too_large = |len: u64| {
+            capacity
+                .filter(|capacity| len > *capacity)
+                .map(|capacity| EngineError::InvalidRequest(format!("{len}-byte value does not fit its {capacity}-byte slot")))
+        };
+        let state = self.bucket(bucket)?;
+        let location = state.store.locate_value(key).ok_or(EngineError::NotFound)?;
+        if let Some(err) = too_large(location.info.value_len) {
+            return Err(err);
+        }
+        if let Some(moved) = client
+            .push_stored(&state.store, key, offset, &location, state.direct_io)
+            .await?
+        {
+            return Ok((object_info(key, &location.info), moved));
+        }
+        let (info, value) = self.local_get(bucket, key.to_owned()).await?;
+        if let Some(err) = too_large(value.len() as u64) {
+            return Err(err);
+        }
+        Ok((info, client.push(key, offset, &value).await?))
+    }
+
+    /// Pushes each key's value from this node's store into its slot of the
+    /// client's buffer, a few keys at a time. A miss, a value larger than its
+    /// slot or a failed transfer is `None`; the client then ignores the slot.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn push_owned(&self, bucket: &BucketContext, client: &rdma::Client, reads: Vec<(String, Slot)>) -> Vec<Option<u64>> {
+        futures::stream::iter(reads.into_iter().map(|(key, slot)| async move {
+            self.push_local(bucket, client, &key, slot.offset, Some(slot.capacity))
+                .await
+                .ok()
+                .map(|(_, moved)| moved)
+        }))
+        .buffered(RDMA_BATCH_KEYS_IN_FLIGHT)
+        .collect()
+        .await
+    }
+
+    /// Pulls each item from its offset of the client's buffer and stores it
+    /// on this node, a few items at a time. A key that is already stored is
+    /// answered without moving its value. Items must have passed
+    /// [`batch::check_write_offsets`].
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn pull_owned(
+        &self,
+        bucket: &BucketContext,
+        client: &rdma::Client,
+        writes: Vec<(u16, WriteItem)>,
+    ) -> EngineResult<Vec<WriteResult>> {
+        let state = self.bucket(bucket)?;
+        Ok(futures::stream::iter(writes.into_iter().map(|(drive, item)| {
+            let state = Arc::clone(&state);
+            async move {
+                if state.store.contains(&item.key) {
+                    return WriteResult::Exists;
+                }
+                let Some(offset) = item.offset else {
+                    return WriteResult::Error(format!("item {} has no offset in the client buffer", item.key));
+                };
+                let value = match client.pull(&item.key, offset, item.size).await {
+                    Ok(value) => value,
+                    Err(err) => return WriteResult::Error(err.to_string()),
+                };
+                match tokio::task::spawn_blocking(move || state.store.put(drive, &item.key, &value, now_ms())).await {
+                    Ok(result) => write_result(result),
+                    Err(err) => WriteResult::Error(join_error(err).to_string()),
+                }
+            }
+        }))
+        .buffered(RDMA_BATCH_KEYS_IN_FLIGHT)
+        .collect()
+        .await)
+    }
+
+    /// RDMA `batch-read`: every owner pushes its keys' values into their
+    /// slots of the client's buffer, in parallel. Returns each key's size,
+    /// `None` for a miss or an owner that could not serve it.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn read_many_rdma(
+        &self,
+        bucket: &BucketContext,
+        keys: &[String],
+        slots: &[Slot],
+        transfer: &RdmaTransfer,
+    ) -> EngineResult<Vec<Option<u64>>> {
+        let client = rdma::Client::new(transfer)?;
+        batch::check_slots(keys.len(), slots, client.buffer_len())?;
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let grouped = self.group(&refs)?;
+        let mut sizes: Vec<Option<u64>> = vec![None; keys.len()];
+        let local_reads: Vec<(String, Slot)> = grouped
+            .local
+            .iter()
+            .map(|(index, _)| (keys[*index].clone(), slots[*index]))
+            .collect();
+        let local = self.push_owned(bucket, &client, local_reads);
+        let view = self.environment.placement().version;
+        let remote = futures::future::join_all(grouped.remote.iter().map(|(node, indices)| async move {
+            let request = PeerRdmaKeys {
+                keys: indices.iter().map(|index| keys[*index].clone()).collect(),
+                slots: indices.iter().map(|index| slots[*index]).collect(),
+                view,
+                agent: transfer.agent.clone(),
+                metadata: transfer.metadata.clone(),
+                buffer: transfer.buffer.clone(),
+            };
+            let reply = self
+                .forward(bucket, node.clone(), PEER_GET_BATCH_RDMA, wire::encode(&request, &[])?)
+                .await?;
+            Ok::<_, EngineError>((indices, wire::decode::<ValuesHeader>(reply)?.0.sizes))
+        }));
+        let (local, remote) = tokio::join!(local, remote);
+        for ((index, _), size) in grouped.local.iter().zip(local) {
+            sizes[*index] = size;
+        }
+        // An unreachable or stale owner leaves its keys as misses.
+        for (indices, owner_sizes) in remote.into_iter().flatten() {
+            if owner_sizes.len() == indices.len() {
+                for (index, size) in indices.iter().zip(owner_sizes) {
+                    sizes[*index] = size;
+                }
+            }
+        }
+        Ok(sizes)
+    }
+
+    /// RDMA `batch-write`: every owner pulls its items from the client's
+    /// buffer and stores them, in parallel; each item gets its own result.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn write_many_rdma(
+        &self,
+        bucket: &BucketContext,
+        items: Vec<WriteItem>,
+        transfer: &RdmaTransfer,
+    ) -> EngineResult<Vec<WriteResult>> {
+        let client = rdma::Client::new(transfer)?;
+        batch::check_write_offsets(&items, client.buffer_len(), MAX_RDMA_VALUE_BYTES)?;
+        let refs: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
+        let grouped = self.group(&refs)?;
+        let mut results = vec![WriteResult::Error("not attempted".to_owned()); items.len()];
+        let local_writes: Vec<(u16, WriteItem)> = grouped
+            .local
+            .iter()
+            .map(|(index, drive)| (*drive, items[*index].clone()))
+            .collect();
+        let local = async {
+            if local_writes.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.pull_owned(bucket, &client, local_writes).await
+        };
+        let view = self.environment.placement().version;
+        let items_ref = &items;
+        let remote = futures::future::join_all(grouped.remote.iter().map(|(node, indices)| async move {
+            let request = PeerRdmaWrite {
+                items: indices.iter().map(|index| items_ref[*index].clone()).collect(),
+                view,
+                agent: transfer.agent.clone(),
+                metadata: transfer.metadata.clone(),
+                buffer: transfer.buffer.clone(),
+            };
+            let outcome = async {
+                let reply = self
+                    .forward(bucket, node.clone(), PEER_PUT_BATCH_RDMA, wire::encode(&request, &[])?)
+                    .await?;
+                Ok::<_, EngineError>(wire::decode::<WriteReply>(reply)?.0.results)
+            }
+            .await;
+            (indices, node, outcome)
+        }));
+        let (local, remote) = tokio::join!(local, remote);
+        for ((index, _), result) in grouped.local.iter().zip(local?) {
+            results[*index] = result;
+        }
+        for (indices, node, outcome) in remote {
+            match outcome {
+                Ok(owner_results) if owner_results.len() == indices.len() => {
+                    for (index, result) in indices.iter().zip(owner_results) {
+                        results[*index] = result;
+                    }
+                }
+                Ok(_) => {
+                    for index in indices {
+                        results[*index] = WriteResult::Error(format!("owner {node} answered a different batch"));
+                    }
+                }
+                Err(err) => {
+                    for index in indices {
+                        results[*index] = WriteResult::Error(format!("owner {node}: {err}"));
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
     /// Refuses a client request routed with an older placement view, so the
     /// client refreshes the view and routes again.
     fn check_client_view(&self, view: Option<u64>) -> EngineResult<()> {
@@ -657,9 +883,15 @@ impl BucketEngine for KvCacheEngine {
             .map_err(store_error)?;
         let store = Arc::new(store);
         let maintenance = self.spawn_maintenance(bucket, Arc::clone(&store), &config);
-        self.buckets
-            .write()
-            .insert(bucket.incarnation, Arc::new(BucketStore { store, maintenance }));
+        self.buckets.write().insert(
+            bucket.incarnation,
+            Arc::new(BucketStore {
+                store,
+                maintenance,
+                #[cfg(all(feature = "nixl", target_os = "linux"))]
+                direct_io: config.direct_io,
+            }),
+        );
         Ok(())
     }
 
@@ -727,6 +959,11 @@ impl BucketEngine for KvCacheEngine {
         #[cfg(all(feature = "nixl", target_os = "linux"))]
         if let Some(transfer) = rdma {
             let (info, moved) = match self.owner(key)? {
+                // A whole value goes from disk straight to the client; a range
+                // is cut from a value the store read and checked as a whole.
+                Owner::Local(_) if range.is_none() => {
+                    self.push_local(bucket, &rdma::Client::new(&transfer)?, key, 0, None).await?
+                }
                 Owner::Local(_) => {
                     let (info, value) = self.local_get(bucket, key.to_owned()).await?;
                     (info, rdma::push(key, &transfer, range_of(&value, range)?).await?)
@@ -888,6 +1125,22 @@ impl BucketEngine for KvCacheEngine {
                     serde_json::from_slice(&request.body).map_err(|err| EngineError::InvalidRequest(err.to_string()))?;
                 keys.validate()?;
                 self.check_client_view(keys.view)?;
+                #[cfg(all(feature = "nixl", target_os = "linux"))]
+                if let Some(transfer) = &request.rdma {
+                    // Values went to the client's buffer; the reply is the sizes.
+                    let sizes = self.read_many_rdma(bucket, &keys.keys, &keys.slots, transfer).await?;
+                    let moved: u64 = sizes.iter().flatten().sum();
+                    let mut response = json_response(&ValuesHeader { sizes })?;
+                    response
+                        .headers
+                        .push((RDMA_BYTES_RESPONSE_HEADER.to_owned(), moved.to_string()));
+                    return Ok(response);
+                }
+                if !keys.slots.is_empty() {
+                    return Err(EngineError::InvalidRequest(
+                        "slots are for a batch-read over RDMA; send the NIXL request headers".to_owned(),
+                    ));
+                }
                 let values = self.read_many(bucket, &keys.keys).await?;
                 let (header, payload) = batch::join_values(&values);
                 Ok(CustomResponse {
@@ -898,6 +1151,19 @@ impl BucketEngine for KvCacheEngine {
             BATCH_WRITE => {
                 let (header, payload): (WriteHeader, Bytes) = wire::decode(request.body)?;
                 self.check_client_view(header.view)?;
+                #[cfg(all(feature = "nixl", target_os = "linux"))]
+                if let Some(transfer) = &request.rdma {
+                    if !payload.is_empty() {
+                        return Err(EngineError::InvalidRequest("a batch-write over RDMA carries no inline values".to_owned()));
+                    }
+                    let results = self.write_many_rdma(bucket, header.items, transfer).await?;
+                    return json_response(&WriteReply { results });
+                }
+                if header.items.iter().any(|item| item.offset.is_some()) {
+                    return Err(EngineError::InvalidRequest(
+                        "item offsets are for a batch-write over RDMA; send the NIXL request headers".to_owned(),
+                    ));
+                }
                 let values = batch::split_values(&header.items, &payload)?;
                 let results = self.write_many(bucket, header.items, values).await?;
                 json_response(&WriteReply { results })
@@ -991,9 +1257,14 @@ impl BucketEngine for KvCacheEngine {
                     metadata: request.metadata,
                     buffer: request.buffer,
                 };
-                let (info, value) = self.local_get(bucket, request.key.clone()).await?;
                 let range = request.range.map(|(start, length)| ByteRange { start, length });
-                let moved = rdma::push(&request.key, &transfer, range_of(&value, range)?).await?;
+                let (info, moved) = if range.is_none() {
+                    self.push_local(bucket, &rdma::Client::new(&transfer)?, &request.key, 0, None)
+                        .await?
+                } else {
+                    let (info, value) = self.local_get(bucket, request.key.clone()).await?;
+                    (info, rdma::push(&request.key, &transfer, range_of(&value, range)?).await?)
+                };
                 wire::encode(
                     &RdmaReply {
                         entry: header_of(&info),
@@ -1024,6 +1295,53 @@ impl BucketEngine for KvCacheEngine {
                     },
                     &[],
                 )
+            }
+            #[cfg(all(feature = "nixl", target_os = "linux"))]
+            PEER_GET_BATCH_RDMA => {
+                let (request, _): (PeerRdmaKeys, Bytes) = wire::decode(body)?;
+                let keys: Vec<&str> = request.keys.iter().map(String::as_str).collect();
+                let drives = self.owned_drives(&keys, request.view)?;
+                let client = rdma::Client::new(&RdmaTransfer {
+                    agent: request.agent,
+                    metadata: request.metadata,
+                    buffer: request.buffer,
+                })?;
+                batch::check_slots(request.keys.len(), &request.slots, client.buffer_len())?;
+                let (positions, reads): (Vec<usize>, Vec<(String, Slot)>) = drives
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, drive)| drive.is_some())
+                    .map(|(index, _)| (index, (request.keys[index].clone(), request.slots[index])))
+                    .unzip();
+                let pushed = self.push_owned(bucket, &client, reads).await;
+                let mut sizes = vec![None; request.keys.len()];
+                for (index, size) in positions.into_iter().zip(pushed) {
+                    sizes[index] = size;
+                }
+                wire::encode(&ValuesHeader { sizes }, &[])
+            }
+            #[cfg(all(feature = "nixl", target_os = "linux"))]
+            PEER_PUT_BATCH_RDMA => {
+                let (request, _): (PeerRdmaWrite, Bytes) = wire::decode(body)?;
+                let keys: Vec<&str> = request.items.iter().map(|item| item.key.as_str()).collect();
+                let drives = self.owned_drives(&keys, request.view)?;
+                let client = rdma::Client::new(&RdmaTransfer {
+                    agent: request.agent,
+                    metadata: request.metadata,
+                    buffer: request.buffer,
+                })?;
+                batch::check_write_offsets(&request.items, client.buffer_len(), MAX_RDMA_VALUE_BYTES)?;
+                let (positions, writes): (Vec<usize>, Vec<(u16, WriteItem)>) = drives
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, drive)| drive.map(|drive| (index, (drive, request.items[index].clone()))))
+                    .unzip();
+                let pulled = self.pull_owned(bucket, &client, writes).await?;
+                let mut results = vec![WriteResult::Error("this node does not own the key".to_owned()); request.items.len()];
+                for (index, result) in positions.into_iter().zip(pulled) {
+                    results[index] = result;
+                }
+                wire::encode(&WriteReply { results }, &[])
             }
             PEER_LIST => {
                 let (request, _): (ListRequest, Bytes) = wire::decode(body)?;
@@ -1208,6 +1526,7 @@ mod tests {
             .map(|(i, key)| WriteItem {
                 key: key.clone(),
                 size: 10 * (i as u64 + 1),
+                offset: None,
             })
             .collect();
         let payload: Vec<u8> = items
@@ -1246,6 +1565,7 @@ mod tests {
         let query = serde_json::to_vec(&KeysRequest {
             keys: keys.clone(),
             view: None,
+            slots: Vec::new(),
         })
         .expect("json");
         let response = engine
@@ -1261,6 +1581,7 @@ mod tests {
         let gapped = serde_json::to_vec(&KeysRequest {
             keys: vec![keys[0].clone(), keys[3].clone(), keys[2].clone()],
             view: None,
+            slots: Vec::new(),
         })
         .expect("json");
         let response = engine
@@ -1284,6 +1605,7 @@ mod tests {
                 items: vec![WriteItem {
                     key: "k".to_owned(),
                     size: 99,
+                    offset: None,
                 }],
                 view: None,
             },
@@ -1291,6 +1613,38 @@ mod tests {
         )
         .expect("encode");
         assert!(engine.custom_operation(&bucket, custom(BATCH_WRITE, short)).await.is_err());
+
+        // Slots and offsets name places in an RDMA client buffer; without
+        // the NIXL headers there is no buffer, so the request is refused.
+        let slotted = serde_json::to_vec(&KeysRequest {
+            keys: vec![keys[0].clone()],
+            view: None,
+            slots: vec![batch::Slot { offset: 0, capacity: 10 }],
+        })
+        .expect("json");
+        let err = engine
+            .custom_operation(&bucket, custom(BATCH_READ, Bytes::from(slotted)))
+            .await
+            .expect_err("slots without RDMA");
+        assert!(matches!(err, EngineError::InvalidRequest(_)), "{err:?}");
+        let placed = wire::encode(
+            &WriteHeader {
+                items: vec![WriteItem {
+                    key: "placed".to_owned(),
+                    size: 1,
+                    offset: Some(0),
+                }],
+                view: None,
+            },
+            b"x",
+        )
+        .expect("encode");
+        let err = engine
+            .custom_operation(&bucket, custom(BATCH_WRITE, placed))
+            .await
+            .expect_err("offsets without RDMA");
+        assert!(matches!(err, EngineError::InvalidRequest(_)), "{err:?}");
+        assert!(!engine.bucket(&bucket).expect("bucket").store.contains("placed"));
     }
 
     #[tokio::test]
@@ -1309,10 +1663,12 @@ mod tests {
                 WriteItem {
                     key: ours.clone(),
                     size: 2,
+                    offset: None,
                 },
                 WriteItem {
                     key: theirs.clone(),
                     size: 1,
+                    offset: None,
                 },
             ],
             view,
@@ -1359,6 +1715,7 @@ mod tests {
         let query = serde_json::to_vec(&KeysRequest {
             keys: vec![theirs],
             view: None,
+            slots: Vec::new(),
         })
         .expect("json");
         let response = engine
@@ -1407,6 +1764,7 @@ mod tests {
         let stale = serde_json::to_vec(&KeysRequest {
             keys: vec![key.clone()],
             view: Some(view.version + 1),
+            slots: Vec::new(),
         })
         .expect("json");
         assert!(matches!(
@@ -1418,6 +1776,7 @@ mod tests {
         let current = serde_json::to_vec(&KeysRequest {
             keys: vec![key],
             view: Some(view.version),
+            slots: Vec::new(),
         })
         .expect("json");
         engine

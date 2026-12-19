@@ -63,7 +63,8 @@ Ownership decides where an entry's bytes live, not who can reach them. The cache
 
 ## Data path
 
-- The owner's disk reads and writes go through io_uring with fixed buffers drawn from the same pre-registered memory pool that NIXL uses, so a read moves from NVMe into registered memory and then to the client with an RDMA write, with no intermediate copy. Writes move the other way: RDMA read from the client into the pool, then a direct write to the open segment.
+- Reads: the owner reads a whole value with io_uring (`rustfs-uring`'s `read_at_into`) straight from its segment file into the NIXL staging chunks the RDMA writes send from, a few chunks in flight, so a value moves from NVMe into registered memory and then to the client with no intermediate copy, and the disk reads, checksums and RDMA writes of its chunks overlap. Each chunk is checksummed as it arrives and the checksums are combined; a mismatch removes the key from the index and the read reports a miss, so the client ignores what landed in its buffer. Ranged reads, and every read when io_uring is unavailable or turned off with `RUSTFS_KV_CACHE_URING_READ=false`, read the whole value through the store, verify it, and copy it into staging. Code: `rustfs/src/kvcache_engine/rdma.rs`.
+- Writes move the other way: RDMA reads from the client into staging chunks, then a direct write to the open segment. They still copy the value once between the two.
 - Each owner limits concurrent RDMA transfers per NIC, and a client limits how many owners may push into it at once, so many owners answering one client cannot overrun that client's NIC.
 - Clients group a batch by owner, cap each request by operation count and bytes, and keep a bounded number of requests in flight per owner and in total. Writes are batched like reads.
 
@@ -72,8 +73,9 @@ Ownership decides where an entry's bytes live, not who can reach them. The cache
 Batch operations are custom operations of the engine. The framework authorizes each request once with SigV4 and the bucket policy action S3 would require (`s3:GetObject` for queries and reads, `s3:PutObject` for writes) before calling the engine.
 
 - **Prefix query:** ordered entry keys in, the length of the longest stored prefix and each entry's location out. One round trip per owner replaces one metadata lookup per page.
-- **Batch read:** (key, destination buffer, length) tuples in; owners push the values into the destination GPU or host memory.
-- **Batch write:** (key, source buffer, length) tuples in; owners pull and append the values and acknowledge once each entry is readable from its owner.
+- **Batch read:** keys in; values out inline in the response, or, when the request carries the NIXL headers, over RDMA: the client registers one buffer for the request and gives each key a slot (offset and capacity) in it, every owner pushes its keys' values into their slots, and the response lists each key's size (`null` for a miss or a value larger than its slot).
+- **Batch write:** items (key, size) in; values inline after the request header, or, over RDMA, at each item's offset in the client's registered buffer, from which every owner pulls its items. Each item gets its own result; a key that is already stored is answered as such without moving its value.
+- Over RDMA, a node forwards the keys it does not own to their owners in one message per owner, carrying the client's agent and buffer, so values still move once between owner and client. Code: `rustfs/src/kvcache_engine/batch.rs`.
 - **S3 operations:** GetObject, HeadObject, PutObject, and DeleteObject on single keys stay available for debugging and tooling, served by the owner. ListObjects (v1 and v2, with or without a delimiter) is best effort over the owners' indexes: every node lists its own keys, rolling keys up to common prefixes in the same pass, and the pages are merged, so a key written during a listing may be missing from it.
 
 ## Memory tier

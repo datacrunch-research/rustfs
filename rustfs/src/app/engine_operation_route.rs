@@ -24,7 +24,7 @@
 
 use crate::app::metadata_route::bucket_from_request;
 use crate::auth::{check_key_valid, get_session_token};
-use crate::bucket_engine::dispatch::bound_bucket;
+use crate::bucket_engine::dispatch::{bound_bucket, rdma_transfer};
 use crate::bucket_engine::{BoundBucket, binding::engine_error};
 use crate::storage::access::{ReqInfo, authorize_request, req_info_mut};
 use async_trait::async_trait;
@@ -139,6 +139,9 @@ async fn call_operation(req: S3Request<Body>, target: OperationTarget) -> S3Resu
     // the call must use the engine and limits that are current now.
     let (bound, spec) = resolve(&target)?;
     let limit = usize::try_from(spec.max_request_bytes).unwrap_or(usize::MAX);
+    // A request with NIXL headers moves its values over RDMA (batch reads
+    // and writes); the body then carries only the keys and buffer offsets.
+    let rdma = rdma_transfer(&bound, &req.headers);
     let mut input = req.input;
     let body = input
         .store_all_limited(limit)
@@ -147,7 +150,7 @@ async fn call_operation(req: S3Request<Body>, target: OperationTarget) -> S3Resu
     let request = CustomRequest {
         operation: spec.name.clone(),
         body,
-        rdma: None,
+        rdma,
     };
     let response = bound
         .engine

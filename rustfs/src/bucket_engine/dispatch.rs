@@ -142,7 +142,7 @@ fn resolve_range(range: &Range, size: u64) -> S3Result<(std::ops::Range<u64>, St
 
 /// The RDMA transfer a request asks for, when the engine moves data over
 /// RDMA and the RDMA service runs.
-fn rdma_transfer(bound: &BoundBucket, headers: &http::HeaderMap) -> Option<rustfs_bucket_engine::RdmaTransfer> {
+pub(crate) fn rdma_transfer(bound: &BoundBucket, headers: &http::HeaderMap) -> Option<rustfs_bucket_engine::RdmaTransfer> {
     if !bound.engine.descriptor().capabilities.rdma {
         return None;
     }

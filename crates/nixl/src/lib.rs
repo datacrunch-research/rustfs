@@ -25,6 +25,11 @@ use nixl_sys::{Agent, AgentConfig, Backend, MemType, OptArgs, Params, ThreadSync
 
 pub mod devices;
 mod mem;
+#[cfg(target_os = "linux")]
+mod uring;
+
+#[cfg(target_os = "linux")]
+pub use uring::ChunkReadTarget;
 
 use mem::HostBuffer;
 use std::collections::{HashMap, VecDeque};

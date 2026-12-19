@@ -96,6 +96,32 @@ impl Value {
     }
 }
 
+/// Where a stored value is, for a reader that reads it itself (for example
+/// straight into memory registered for RDMA) instead of through
+/// [`KvStore::get`]. Holding it keeps the segment file open, as a read in
+/// progress does, even if eviction drops the segment meanwhile. The reader
+/// must check the bytes against `crc` and report a mismatch with
+/// [`KvStore::discard_corrupt`], so a damaged value becomes a miss.
+#[derive(Debug, Clone)]
+pub struct ValueLocation {
+    segment: Arc<SegmentFile>,
+    entry_offset: u64,
+    pub info: EntryInfo,
+}
+
+impl ValueLocation {
+    /// The segment file, opened with `O_DIRECT` when the store uses direct I/O.
+    pub fn file(&self) -> &Arc<std::fs::File> {
+        self.segment.file()
+    }
+
+    /// Byte offset of the value in [`Self::file`]: block-aligned, and the
+    /// value is followed by padding up to the next block.
+    pub fn value_offset(&self) -> u64 {
+        SegmentFile::value_offset(self.entry_offset)
+    }
+}
+
 /// Lets a reader hand the read buffer on (for example as `Bytes`) without
 /// copying it.
 impl AsRef<[u8]> for Value {
@@ -601,6 +627,29 @@ impl KvStore {
         }
     }
 
+    /// Where `key`'s value is, for a reader that reads it itself.
+    pub fn locate_value(&self, key: &str) -> Option<ValueLocation> {
+        self.locate(key).map(|location| ValueLocation {
+            info: entry_info(&location),
+            entry_offset: location.offset,
+            segment: location.segment,
+        })
+    }
+
+    /// Drops `key` from the index after a reader found that its value at
+    /// `location` fails its checksum, unless the key has moved since.
+    pub fn discard_corrupt(&self, key: &str, location: &ValueLocation) {
+        let location = Location {
+            drive: location.info.drive,
+            segment: Arc::clone(&location.segment),
+            offset: location.entry_offset,
+            value_len: location.info.value_len,
+            value_crc: location.info.value_crc,
+            write_time_ms: location.info.write_time_ms,
+        };
+        self.forget(key, &location);
+    }
+
     /// Looks `key` up without touching the segment's reference count, so
     /// concurrent lookups of entries in the same segment do not contend.
     pub fn head(&self, key: &str) -> Option<EntryInfo> {
@@ -946,6 +995,33 @@ mod tests {
 
         assert!(store.get("k").expect("get").is_none());
         assert!(!store.contains("k"));
+    }
+
+    #[test]
+    fn a_located_value_is_read_from_its_file_and_a_corrupt_one_is_discarded() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (store, _) = open(&drives(root.path(), 1));
+        store.put(0, "k", &value(4, 20_000), 1).expect("put");
+        store.put(0, "other", &value(5, 300), 2).expect("put");
+        let location = store.locate_value("k").expect("present");
+        assert_eq!(location.info, store.head("k").expect("head"));
+        assert_eq!(location.value_offset() % crate::BLOCK_SIZE as u64, 0, "values start on a block");
+        let mut read = vec![0u8; 20_000];
+        std::os::unix::fs::FileExt::read_exact_at(location.file().as_ref(), &mut read, location.value_offset()).expect("read");
+        assert_eq!(read, value(4, 20_000));
+        assert!(store.locate_value("missing").is_none());
+
+        // A rewrite after a delete moves the key: discarding the old location
+        // must not drop the new value.
+        assert!(store.delete("k", 3).expect("delete"));
+        store.put(0, "k", &value(6, 100), 4).expect("put");
+        store.discard_corrupt("k", &location);
+        assert_eq!(store.get("k").expect("get").expect("kept").as_slice(), &value(6, 100)[..]);
+
+        let current = store.locate_value("k").expect("present");
+        store.discard_corrupt("k", &current);
+        assert!(!store.contains("k"), "the reader's location is discarded");
+        assert!(store.contains("other"));
     }
 
     #[test]

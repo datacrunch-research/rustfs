@@ -12,10 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Batch operations of the `kv-cache` engine, with values carried inline:
-//! the client-facing custom operations (`prefix-query`, `batch-read`,
-//! `batch-write`) and the per-owner messages they fan out as. Keys of one
-//! request are grouped by owner and every owner is asked once, in parallel.
+//! Batch operations of the `kv-cache` engine: the client-facing custom
+//! operations (`prefix-query`, `batch-read`, `batch-write`) and the
+//! per-owner messages they fan out as. Keys of one request are grouped by
+//! owner and every owner is asked once, in parallel.
+//!
+//! Values travel inline in the request and response bodies, or, when the
+//! request carries NIXL headers, over RDMA: the client registers one buffer
+//! for the request and gives every key its place in it (a [`Slot`] for a
+//! read, an `offset` for a written item). Each owner then moves its keys'
+//! values directly to or from that buffer, also for keys a peer forwarded.
 
 use bytes::{Bytes, BytesMut};
 use rustfs_bucket_engine::{EngineError, EngineResult};
@@ -34,6 +40,10 @@ pub(crate) const PLACEMENT_HASH: &str = "xxh3-64-rendezvous-v1";
 pub(crate) const PEER_CONTAINS: &str = "peer-contains";
 pub(crate) const PEER_GET_BATCH: &str = "peer-get-batch";
 pub(crate) const PEER_PUT_BATCH: &str = "peer-put-batch";
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+pub(crate) const PEER_GET_BATCH_RDMA: &str = "peer-get-batch-rdma";
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+pub(crate) const PEER_PUT_BATCH_RDMA: &str = "peer-put-batch-rdma";
 
 /// Most keys in one query or read request.
 pub(crate) const MAX_BATCH_KEYS: usize = 4096;
@@ -47,6 +57,15 @@ pub(crate) const MAX_VIEW_REQUEST_BYTES: u64 = 1024;
 /// Largest batch-read response; a client asks for more in several requests.
 pub(crate) const MAX_READ_RESPONSE_BYTES: u64 = 1 << 30;
 
+/// Where one key's value lands in the client's registered buffer, for a
+/// `batch-read` over RDMA: `capacity` bytes from `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Slot {
+    pub offset: u64,
+    pub capacity: u64,
+}
+
 /// `prefix-query` and `batch-read` request: keys in prefix order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +75,9 @@ pub(crate) struct KeysRequest {
     /// older view is refused so the client refreshes it.
     #[serde(default)]
     pub view: Option<u64>,
+    /// One slot per key when a `batch-read` moves values over RDMA.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<Slot>,
 }
 
 impl KeysRequest {
@@ -68,6 +90,60 @@ impl KeysRequest {
         }
         Ok(())
     }
+}
+
+/// Checks the slots of an RDMA `batch-read`: one per key, each inside the
+/// client's buffer of `buffer_len` bytes.
+#[cfg_attr(not(all(feature = "nixl", target_os = "linux")), cfg(test))]
+pub(crate) fn check_slots(keys: usize, slots: &[Slot], buffer_len: u64) -> EngineResult<()> {
+    if slots.len() != keys {
+        return Err(EngineError::InvalidRequest(format!(
+            "an RDMA batch-read needs one slot per key: {keys} keys, {} slots",
+            slots.len()
+        )));
+    }
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.offset.checked_add(slot.capacity).is_none_or(|end| end > buffer_len) {
+            return Err(EngineError::InvalidRequest(format!(
+                "slot {index} ({} bytes at offset {}) does not fit the client buffer of {buffer_len} bytes",
+                slot.capacity, slot.offset
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the items of an RDMA `batch-write`: each has an offset, a size of
+/// at most `max_value` bytes, and lies inside the client's buffer.
+#[cfg_attr(not(all(feature = "nixl", target_os = "linux")), cfg(test))]
+pub(crate) fn check_write_offsets(items: &[WriteItem], buffer_len: u64, max_value: u64) -> EngineResult<()> {
+    if items.len() > MAX_BATCH_KEYS {
+        return Err(EngineError::InvalidRequest(format!(
+            "{} items in one request; the limit is {MAX_BATCH_KEYS}",
+            items.len()
+        )));
+    }
+    for item in items {
+        let Some(offset) = item.offset else {
+            return Err(EngineError::InvalidRequest(format!(
+                "item {} has no offset in the client buffer",
+                item.key
+            )));
+        };
+        if item.size > max_value {
+            return Err(EngineError::InvalidRequest(format!(
+                "item {} of {} bytes exceeds the {max_value}-byte limit",
+                item.key, item.size
+            )));
+        }
+        if offset.checked_add(item.size).is_none_or(|end| end > buffer_len) {
+            return Err(EngineError::InvalidRequest(format!(
+                "item {} ({} bytes at offset {offset}) does not fit the client buffer of {buffer_len} bytes",
+                item.key, item.size
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +171,10 @@ pub(crate) struct ValuesHeader {
 pub(crate) struct WriteItem {
     pub key: String,
     pub size: u64,
+    /// Where the value starts in the client's registered buffer, when the
+    /// `batch-write` moves values over RDMA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
 }
 
 /// `batch-write` request header (followed by the values, concatenated in
@@ -155,6 +235,33 @@ pub(crate) struct ContainsReply {
 pub(crate) struct PeerWrite {
     pub items: Vec<WriteItem>,
     pub view: u64,
+}
+
+/// Per-owner RDMA batch read: the owner pushes each key's value into its
+/// slot of the client's buffer.
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerRdmaKeys {
+    pub keys: Vec<String>,
+    pub slots: Vec<Slot>,
+    pub view: u64,
+    pub agent: String,
+    pub metadata: String,
+    pub buffer: String,
+}
+
+/// Per-owner RDMA batch write: the owner pulls each item from its offset
+/// of the client's buffer.
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PeerRdmaWrite {
+    pub items: Vec<WriteItem>,
+    pub view: u64,
+    pub agent: String,
+    pub metadata: String,
+    pub buffer: String,
 }
 
 /// Splits concatenated values into one slice per item (zero copy),
@@ -230,6 +337,7 @@ mod tests {
         WriteItem {
             key: key.to_owned(),
             size,
+            offset: None,
         }
     }
 
@@ -261,12 +369,63 @@ mod tests {
     }
 
     #[test]
+    fn rdma_read_slots_must_match_the_keys_and_fit_the_client_buffer() {
+        let slot = |offset, capacity| Slot { offset, capacity };
+        assert!(check_slots(2, &[slot(0, 10), slot(10, 6)], 16).is_ok());
+        assert!(check_slots(2, &[slot(0, 10)], 16).is_err(), "one slot per key");
+        assert!(check_slots(1, &[slot(10, 7)], 16).is_err(), "past the end of the buffer");
+        assert!(check_slots(1, &[slot(u64::MAX, 2)], u64::MAX).is_err(), "offset overflow");
+        assert!(check_slots(0, &[], 16).is_ok());
+    }
+
+    #[test]
+    fn rdma_write_items_need_an_offset_inside_the_client_buffer() {
+        let at = |key: &str, size, offset| WriteItem {
+            key: key.to_owned(),
+            size,
+            offset: Some(offset),
+        };
+        assert!(check_write_offsets(&[at("a", 10, 0), at("b", 6, 10)], 16, 64).is_ok());
+        assert!(check_write_offsets(&[item("a", 10)], 16, 64).is_err(), "no offset");
+        assert!(check_write_offsets(&[at("a", 10, 7)], 16, 64).is_err(), "past the end of the buffer");
+        assert!(check_write_offsets(&[at("a", 10, 0)], 16, 8).is_err(), "over the value limit");
+        assert!(check_write_offsets(&[at("a", 2, u64::MAX)], u64::MAX, 64).is_err(), "offset overflow");
+        let too_many: Vec<WriteItem> = (0..=MAX_BATCH_KEYS).map(|i| at(&i.to_string(), 0, 0)).collect();
+        assert!(check_write_offsets(&too_many, 16, 64).is_err());
+    }
+
+    #[test]
+    fn rdma_fields_are_optional_on_the_wire() {
+        let inline: KeysRequest = serde_json::from_value(serde_json::json!({"keys": ["a"]})).expect("json");
+        assert!(inline.slots.is_empty());
+        let rdma: KeysRequest = serde_json::from_value(serde_json::json!({
+            "keys": ["a"],
+            "slots": [{"offset": 4096, "capacity": 28311552}],
+        }))
+        .expect("json");
+        assert_eq!(
+            rdma.slots,
+            [Slot {
+                offset: 4096,
+                capacity: 28_311_552
+            }]
+        );
+        assert!(serde_json::from_value::<Slot>(serde_json::json!({"offset": 0, "capacity": 1, "x": 2})).is_err());
+        // Inline items keep their old wire shape.
+        assert_eq!(
+            serde_json::to_value(item("a", 3)).expect("json"),
+            serde_json::json!({"key": "a", "size": 3})
+        );
+    }
+
+    #[test]
     fn prefix_stops_at_the_first_miss_and_requests_are_bounded() {
         assert_eq!(longest_prefix(&[true, true, false, true]), 2);
         assert_eq!(longest_prefix(&[]), 0);
         let too_many = KeysRequest {
             keys: vec!["k".to_owned(); MAX_BATCH_KEYS + 1],
             view: None,
+            slots: Vec::new(),
         };
         assert!(too_many.validate().is_err());
         assert_eq!(

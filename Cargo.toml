@@ -454,3 +454,8 @@ strip = "none"
 # Pin upstream fixes until compatible crates.io releases are available.
 [patch.crates-io]
 zstd = { path = "crates/zstd-compat" }
+
+# LOCAL ONLY: `read_at_into` is in the local rustfs-uring checkout (branch
+# kv-read-into); replace with a pinned fork revision before pushing.
+[patch."https://github.com/rustfs/uring.git"]
+rustfs-uring = { path = "../rustfs-uring" }
