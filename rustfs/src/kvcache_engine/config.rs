@@ -28,7 +28,7 @@ pub(crate) struct KvCacheConfig {
     pub replication: u8,
     /// Size of every segment file, MiB.
     pub segment_mib: u64,
-    /// Drop segments whose newest entry is older than this.
+    /// Drop segments nothing has written to or read from for this long.
     pub max_age_secs: Option<u64>,
     pub high_watermark: f64,
     pub low_watermark: f64,

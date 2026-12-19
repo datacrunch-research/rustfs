@@ -311,7 +311,11 @@ impl KvCacheEngine {
         let state = self.bucket(bucket)?;
         tokio::task::spawn_blocking(move || {
             let info = state.store.head(&key).ok_or(EngineError::NotFound)?;
-            let value = state.store.get(&key).map_err(store_error)?.ok_or(EngineError::NotFound)?;
+            let value = state
+                .store
+                .get(&key, now_ms())
+                .map_err(store_error)?
+                .ok_or(EngineError::NotFound)?;
             Ok((object_info(&key, &info), Bytes::from_owner(value)))
         })
         .await
@@ -433,7 +437,7 @@ impl KvCacheEngine {
                 local_keys
                     .into_iter()
                     .map(|(index, key)| {
-                        let value = state.store.get(&key).ok().flatten();
+                        let value = state.store.get(&key, now_ms()).ok().flatten();
                         (index, value.map(|value| Bytes::copy_from_slice(value.as_slice())))
                     })
                     .collect::<Vec<_>>()
@@ -575,7 +579,7 @@ impl KvCacheEngine {
                 .map(|capacity| EngineError::InvalidRequest(format!("{len}-byte value does not fit its {capacity}-byte slot")))
         };
         let state = self.bucket(bucket)?;
-        let location = state.store.locate_value(key).ok_or(EngineError::NotFound)?;
+        let location = state.store.locate_value(key, now_ms()).ok_or(EngineError::NotFound)?;
         if let Some(err) = too_large(location.info.value_len) {
             return Err(err);
         }
@@ -879,15 +883,19 @@ impl KvCacheEngine {
                 })
                 .await;
                 match pass {
-                    Ok(Ok(report)) if report.aged_segments + report.capacity_segments > 0 || !report.full_drives.is_empty() => {
+                    Ok(Ok(report)) if report.keys_removed + report.deleted_freed > 0 || !report.full_drives.is_empty() => {
                         debug!(
                             event = EVENT_KV_CACHE_MAINTENANCE,
                             component = LOG_COMPONENT_APP,
                             subsystem = LOG_SUBSYSTEM_KV_CACHE,
                             result = "evicted",
                             bucket = %bucket_name,
-                            aged_segments = report.aged_segments,
-                            capacity_segments = report.capacity_segments,
+                            aged_entries = report.aged_entries,
+                            capacity_entries = report.capacity_entries,
+                            dropped_segments = report.dropped_segments,
+                            punched_bytes = report.punched_bytes,
+                            deleted_freed = report.deleted_freed,
+                            deferred_punches = report.deferred_punches,
                             keys_removed = report.keys_removed,
                             full_drives = report.full_drives.len(),
                             "KV cache capacity pass"
@@ -1273,7 +1281,7 @@ impl BucketEngine for KvCacheEngine {
                     owned
                         .into_iter()
                         .map(|key| {
-                            key.and_then(|key| state.store.get(&key).ok().flatten())
+                            key.and_then(|key| state.store.get(&key, now_ms()).ok().flatten())
                                 .map(|value| Bytes::copy_from_slice(value.as_slice()))
                         })
                         .collect::<Vec<_>>()

@@ -15,10 +15,10 @@
 //! The per-node store: one writer per drive, an in-memory index of every
 //! entry this node holds, rebuilt from segment files at open.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 
@@ -57,6 +57,75 @@ struct Location {
     value_len: u64,
     value_crc: u32,
     write_time_ms: u64,
+    /// When the value was last read (unix ms), shared by every copy of this
+    /// location; seeded with the write time. Only reads of the value move
+    /// it, so eviction follows reads rather than existence checks.
+    last_access_ms: Arc<AtomicU64>,
+}
+
+/// Reads refresh an entry's last access at most this often, so a hot entry
+/// costs one atomic load per read and one store per interval.
+const ACCESS_REFRESH_MS: u64 = 1_000;
+
+/// Entries one eviction pass evicts at most per drive, which bounds the hole
+/// punches (and their short exclusive holds on segment files) per pass.
+pub const MAX_EVICTIONS_PER_DRIVE_PASS: usize = 256;
+
+/// A segment written or read this recently is hot: punching it can stall
+/// its readers (a punch waits for the reads in flight on the file, and new
+/// reads of the file wait for the punch), so its punches are paced.
+const HOT_SEGMENT_MS: u64 = 5_000;
+
+/// Punches one pass makes at most in a hot segment, unless the drive is
+/// above its emergency watermark; the rest of its ranges wait for later
+/// passes. Measured harmless: 16 punches a second into the files 16 readers
+/// of 27 MiB entries were using left read latency unchanged.
+const MAX_PUNCHES_PER_HOT_SEGMENT: usize = 8;
+
+/// A range to free: `(offset, len, deletes)`, where `deletes` counts the
+/// deleted (rather than evicted) entries in it.
+type FreeRange = (u64, u64, u32);
+
+/// Sorts ranges and joins the ones that touch, so neighbouring entries are
+/// freed with one punch.
+fn merge_ranges(mut ranges: Vec<FreeRange>) -> Vec<FreeRange> {
+    ranges.sort_unstable();
+    let mut merged: Vec<FreeRange> = Vec::with_capacity(ranges.len());
+    for (offset, len, deletes) in ranges {
+        match merged.last_mut() {
+            Some((start, run, count)) if *start + *run == offset => {
+                *run += len;
+                *count += deletes;
+            }
+            _ => merged.push((offset, len, deletes)),
+        }
+    }
+    merged
+}
+
+impl Location {
+    fn new(drive: u16, segment: Arc<SegmentFile>, offset: u64, value_len: u64, value_crc: u32, write_time_ms: u64) -> Self {
+        Self {
+            drive,
+            segment,
+            offset,
+            value_len,
+            value_crc,
+            write_time_ms,
+            last_access_ms: Arc::new(AtomicU64::new(write_time_ms)),
+        }
+    }
+
+    /// Records a read of the value at `now_ms`.
+    fn touch(&self, now_ms: u64) {
+        if now_ms >= self.last_access_ms.load(Ordering::Relaxed).saturating_add(ACCESS_REFRESH_MS) {
+            self.last_access_ms.fetch_max(now_ms, Ordering::Relaxed);
+        }
+    }
+
+    fn last_access_ms(&self) -> u64 {
+        self.last_access_ms.load(Ordering::Relaxed)
+    }
 }
 
 /// What a lookup reports about an entry.
@@ -178,6 +247,11 @@ struct DriveState {
     next_id: Mutex<SegmentId>,
     /// Above the emergency watermark: new entries are refused.
     full: AtomicBool,
+    /// Ranges of entries already gone from the index whose blocks are still
+    /// to be freed: deleted entries (freed by the next eviction pass, so a
+    /// delete never waits for a punch; those in the open segment wait for
+    /// its seal) and evictions deferred from a hot segment.
+    pending_frees: Mutex<Vec<(SegmentId, FreeRange)>>,
 }
 
 /// What open found on disk.
@@ -196,15 +270,26 @@ pub struct RecoveryReport {
     pub empty_removed: usize,
     /// Tombstones replayed (persisted deletes).
     pub tombstones: usize,
+    /// Footer entries skipped because eviction punched them out.
+    pub punched: usize,
 }
 
 /// What one eviction pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EvictionReport {
-    /// Segments dropped for exceeding the maximum age.
-    pub aged_segments: usize,
-    /// Segments dropped to bring a drive under its low watermark.
-    pub capacity_segments: usize,
+    /// Entries evicted for being unused longer than the maximum age.
+    pub aged_entries: usize,
+    /// Entries evicted to bring a drive under its low watermark.
+    pub capacity_entries: usize,
+    /// Segments unlinked because none of their entries was left.
+    pub dropped_segments: usize,
+    /// Bytes freed by punching evicted and deleted entries out of live
+    /// segments.
+    pub punched_bytes: u64,
+    /// Deleted entries whose space this pass freed.
+    pub deleted_freed: usize,
+    /// Ranges left for a later pass because their segment is hot.
+    pub deferred_punches: usize,
     pub keys_removed: usize,
     /// Drives left above the emergency watermark, refusing new entries.
     pub full_drives: Vec<u16>,
@@ -258,6 +343,7 @@ impl KvStore {
                     segments: RwLock::new(BTreeMap::new()),
                     next_id: Mutex::new(1),
                     full: AtomicBool::new(false),
+                    pending_frees: Mutex::new(Vec::new()),
                 })
                 .collect(),
             index: (0..INDEX_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
@@ -330,14 +416,13 @@ impl KvStore {
                     report.tombstones += 1;
                     continue;
                 }
-                let location = Location {
-                    drive,
-                    segment: Arc::clone(&file),
-                    offset,
-                    value_len: meta.value_len,
-                    value_crc: meta.value_crc,
-                    write_time_ms: meta.write_time_ms,
-                };
+                if !file.holds_data(offset) {
+                    // Evicted and punched out; the footer still lists it.
+                    report.punched += 1;
+                    continue;
+                }
+                let location =
+                    Location::new(drive, Arc::clone(&file), offset, meta.value_len, meta.value_crc, meta.write_time_ms);
                 if self.insert_if_absent(&meta.key, location) {
                     info.live_bytes += entry_footprint(meta.value_len);
                     info.keys.push(meta.key);
@@ -390,62 +475,132 @@ impl KvStore {
             .is_some_and(|state| state.full.load(Ordering::Acquire))
     }
 
-    /// One capacity pass over every drive: drop sealed segments older than
-    /// the maximum age (sealing an idle open segment that aged out), then,
-    /// above the high watermark, drop the oldest sealed segments until the
-    /// drive's estimated usage is below the low watermark. A drive still at
-    /// or above the emergency watermark refuses new entries until a later
-    /// pass finds it below.
+    /// One capacity pass over every drive. Entries are evicted one by one,
+    /// least recently used first: those unused for longer than the maximum
+    /// age, then, above the high watermark, more until the drive's estimated
+    /// usage is below the low watermark (at most
+    /// [`MAX_EVICTIONS_PER_DRIVE_PASS`] per drive and pass). An entry is used
+    /// when it is written and when its value is read ([`Self::get`],
+    /// [`Self::locate_value`]); lookups that do not read the value (`head`,
+    /// `contains`, `list`) do not count. Only sealed segments are evicted
+    /// from (an idle open segment is sealed first). An evicted entry leaves
+    /// the index at once; its blocks are then freed by punching a hole, or
+    /// with its whole segment once nothing in the segment is live. Entries
+    /// deleted since the last pass are freed the same way, whatever the
+    /// usage. A drive
+    /// still at or above the emergency watermark refuses new entries until a
+    /// later pass finds it below.
     pub fn evict(&self, fs: &dyn FsStats, policy: &CapacityPolicy, now_ms: u64) -> KvResult<EvictionReport> {
         let mut report = EvictionReport::default();
+        // Computed on first need: one scan of the index for all drives.
+        let mut recency: Option<HashMap<(u16, SegmentId), u64>> = None;
         for (drive, state) in self.drives.iter().enumerate() {
             let drive = drive as u16;
             if let Some(max_age_ms) = policy.max_age_ms {
-                let expired = |newest_write_ms: u64| newest_write_ms.saturating_add(max_age_ms) <= now_ms;
-                {
-                    let mut writer_slot = state.writer.lock();
-                    let idle = writer_slot.as_ref().is_some_and(|writer| {
-                        state
-                            .segments
-                            .read()
-                            .get(&writer.id())
-                            .is_some_and(|info| expired(info.newest_write_ms))
-                    });
-                    if idle && let Some(mut writer) = writer_slot.take() {
-                        writer.seal(now_ms)?;
-                        if let Some(info) = state.segments.write().get_mut(&writer.id()) {
-                            info.sealed = true;
-                        }
+                // Seal an idle open segment so its entries can age out too.
+                let recency = recency.get_or_insert_with(|| self.segment_recency());
+                let mut writer_slot = state.writer.lock();
+                let idle = writer_slot.as_ref().is_some_and(|writer| {
+                    recency
+                        .get(&(drive, writer.id()))
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(max_age_ms)
+                        <= now_ms
+                });
+                if idle && let Some(mut writer) = writer_slot.take() {
+                    writer.seal(now_ms)?;
+                    if let Some(info) = state.segments.write().get_mut(&writer.id()) {
+                        info.sealed = true;
                     }
-                }
-                let aged: Vec<SegmentId> = self
-                    .segments(drive)
-                    .into_iter()
-                    .filter(|segment| segment.sealed && expired(segment.newest_write_ms))
-                    .map(|segment| segment.id)
-                    .collect();
-                for id in aged {
-                    report.keys_removed += self.drop_segment(drive, id)?;
-                    report.aged_segments += 1;
                 }
             }
 
             let usage = fs.usage(&state.dir)?;
             let total = usage.total_bytes.max(1) as f64;
             let mut used = usage.total_bytes.saturating_sub(usage.available_bytes) as f64;
-            if used / total >= policy.watermarks.high {
-                let mut candidates: Vec<SegmentStat> =
-                    self.segments(drive).into_iter().filter(|segment| segment.sealed).collect();
-                candidates.sort_by_key(|segment| (segment.newest_write_ms, segment.id));
-                for segment in candidates {
-                    if used / total < policy.watermarks.low {
+            let over = used / total >= policy.watermarks.high;
+            // Above the emergency watermark, space comes first: no pacing.
+            let urgent = used / total >= policy.watermarks.emergency;
+            // Ranges to free per segment: evicted entries, and pending ones.
+            let mut evicted: BTreeMap<SegmentId, Vec<FreeRange>> = BTreeMap::new();
+            if over || policy.max_age_ms.is_some() {
+                let idle_until = policy.max_age_ms.map(|max_age_ms| now_ms.saturating_sub(max_age_ms));
+                let mut count = 0usize;
+                for (last_access_ms, key, location) in self.lru_entries(drive) {
+                    let idle = idle_until.is_some_and(|until| last_access_ms <= until);
+                    let pressed = over && used / total >= policy.watermarks.low;
+                    if (!idle && !pressed) || count >= MAX_EVICTIONS_PER_DRIVE_PASS {
+                        // Sorted by last access: nothing later is idle either.
                         break;
                     }
-                    report.keys_removed += self.drop_segment(drive, segment.id)?;
-                    report.capacity_segments += 1;
-                    used -= self.options.segment_bytes as f64;
+                    if self.forget(&key, &location) {
+                        let footprint = entry_footprint(location.value_len);
+                        evicted
+                            .entry(location.segment.id())
+                            .or_default()
+                            .push((location.offset, footprint, 0));
+                        used -= footprint as f64;
+                        count += 1;
+                        report.keys_removed += 1;
+                        if idle {
+                            report.aged_entries += 1;
+                        } else {
+                            report.capacity_entries += 1;
+                        }
+                    }
                 }
             }
+            {
+                let mut pending = state.pending_frees.lock();
+                let segments = state.segments.read();
+                pending.retain(|(id, range)| match segments.get(id) {
+                    // The open segment is never punched: wait for its seal.
+                    Some(info) if !info.sealed => true,
+                    Some(_) => {
+                        evicted.entry(*id).or_default().push(*range);
+                        false
+                    }
+                    // Already dropped with its segment.
+                    None => false,
+                });
+            }
+            let mut deferred: Vec<(SegmentId, FreeRange)> = Vec::new();
+            for (id, ranges) in evicted {
+                let segment = {
+                    let segments = state.segments.read();
+                    segments.get(&id).map(|info| (info.live_bytes == 0, Arc::clone(&info.file)))
+                };
+                let Some((empty, file)) = segment else {
+                    continue;
+                };
+                let deletes: u32 = ranges.iter().map(|(_, _, deletes)| deletes).sum();
+                if empty {
+                    self.drop_segment(drive, id)?;
+                    report.dropped_segments += 1;
+                    report.deleted_freed += deletes as usize;
+                    continue;
+                }
+                let hot = !urgent && {
+                    let recency = recency.get_or_insert_with(|| self.segment_recency());
+                    recency
+                        .get(&(drive, id))
+                        .is_some_and(|last_used| last_used.saturating_add(HOT_SEGMENT_MS) > now_ms)
+                };
+                for (index, range) in merge_ranges(ranges).into_iter().enumerate() {
+                    if hot && index >= MAX_PUNCHES_PER_HOT_SEGMENT {
+                        deferred.push((id, range));
+                        report.deferred_punches += 1;
+                        continue;
+                    }
+                    let (offset, len, deletes) = range;
+                    if file.punch(offset, len)? {
+                        report.punched_bytes += len;
+                    }
+                    report.deleted_freed += deletes as usize;
+                }
+            }
+            state.pending_frees.lock().extend(deferred);
             let full = used / total >= policy.watermarks.emergency;
             state.full.store(full, Ordering::Release);
             if full {
@@ -457,6 +612,48 @@ impl KvStore {
             }
         }
         Ok(report)
+    }
+
+    /// The live entries of `drive`'s sealed segments, least recently used
+    /// first (ties in write order).
+    fn lru_entries(&self, drive: u16) -> Vec<(u64, String, Location)> {
+        let state = &self.drives[usize::from(drive)];
+        let sealed: HashSet<SegmentId> = state
+            .segments
+            .read()
+            .iter()
+            .filter(|(_, info)| info.sealed)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut entries = Vec::new();
+        for shard in &self.index {
+            for (key, location) in shard.read().iter() {
+                if location.drive == drive && sealed.contains(&location.segment.id()) {
+                    entries.push((location.last_access_ms(), key.clone(), location.clone()));
+                }
+            }
+        }
+        entries.sort_by_key(|(last_access_ms, _, location)| (*last_access_ms, location.segment.id(), location.offset));
+        entries
+    }
+
+    /// When each segment was last used: the latest of its newest write and
+    /// the last reads of the entries it still holds in the index.
+    fn segment_recency(&self) -> HashMap<(u16, SegmentId), u64> {
+        let mut recency: HashMap<(u16, SegmentId), u64> = HashMap::new();
+        for (drive, state) in self.drives.iter().enumerate() {
+            for (id, info) in state.segments.read().iter() {
+                recency.insert((drive as u16, *id), info.newest_write_ms);
+            }
+        }
+        for shard in &self.index {
+            for location in shard.read().values() {
+                if let Some(last_used) = recency.get_mut(&(location.drive, location.segment.id())) {
+                    *last_used = (*last_used).max(location.last_access_ms());
+                }
+            }
+        }
+        recency
     }
 
     fn insert_if_absent(&self, key: &str, location: Location) -> bool {
@@ -514,14 +711,14 @@ impl KvStore {
             return Ok(PutOutcome::Exists);
         }
         let appended = self.append_locked(state, &mut writer_slot, key, value, now_ms, false)?;
-        let location = Location {
+        let location = Location::new(
             drive,
-            segment: Arc::clone(&appended.file),
-            offset: appended.offset,
-            value_len: value.len(),
-            value_crc: appended.value_crc,
-            write_time_ms: now_ms,
-        };
+            Arc::clone(&appended.file),
+            appended.offset,
+            value.len(),
+            appended.value_crc,
+            now_ms,
+        );
         let inserted = self.insert_if_absent(key, location);
         if inserted && let Some(info) = state.segments.write().get_mut(&appended.id) {
             info.keys.push(key.to_owned());
@@ -594,12 +791,14 @@ impl KvStore {
         }
     }
 
-    /// Reads `key`. A value that fails its checksum is removed from the index
-    /// and reported as a miss.
-    pub fn get(&self, key: &str) -> KvResult<Option<Value>> {
+    /// Reads `key` at `now_ms`, which counts as an access for eviction. A
+    /// value that fails its checksum is removed from the index and reported
+    /// as a miss.
+    pub fn get(&self, key: &str, now_ms: u64) -> KvResult<Option<Value>> {
         let Some(location) = self.locate(key) else {
             return Ok(None);
         };
+        location.touch(now_ms);
         match location
             .segment
             .read_value(location.offset, location.value_len, location.value_crc)
@@ -616,44 +815,51 @@ impl KvStore {
         }
     }
 
-    fn forget(&self, key: &str, location: &Location) {
+    /// Removes `key` from the index if it still points at `location`;
+    /// returns whether it did.
+    fn forget(&self, key: &str, location: &Location) -> bool {
         let mut shard = self.index[shard_of(key)].write();
-        if shard
+        if !shard
             .get(key)
             .is_some_and(|current| Arc::ptr_eq(&current.segment, &location.segment) && current.offset == location.offset)
         {
-            shard.remove(key);
-            drop(shard);
-            if let Some(info) = self.drives[usize::from(location.drive)]
-                .segments
-                .write()
-                .get_mut(&location.segment.id())
-            {
-                info.live_bytes = info.live_bytes.saturating_sub(entry_footprint(location.value_len));
-            }
+            return false;
         }
+        shard.remove(key);
+        drop(shard);
+        if let Some(info) = self.drives[usize::from(location.drive)]
+            .segments
+            .write()
+            .get_mut(&location.segment.id())
+        {
+            info.live_bytes = info.live_bytes.saturating_sub(entry_footprint(location.value_len));
+        }
+        true
     }
 
-    /// Where `key`'s value is, for a reader that reads it itself.
-    pub fn locate_value(&self, key: &str) -> Option<ValueLocation> {
-        self.locate(key).map(|location| ValueLocation {
-            info: entry_info(&location),
-            entry_offset: location.offset,
-            segment: location.segment,
-        })
+    /// Where `key`'s value is, for a reader that reads it itself at
+    /// `now_ms`; counts as an access for eviction, like [`Self::get`].
+    pub fn locate_value(&self, key: &str, now_ms: u64) -> Option<ValueLocation> {
+        self.locate(key)
+            .inspect(|location| location.touch(now_ms))
+            .map(|location| ValueLocation {
+                info: entry_info(&location),
+                entry_offset: location.offset,
+                segment: location.segment,
+            })
     }
 
     /// Drops `key` from the index after a reader found that its value at
     /// `location` fails its checksum, unless the key has moved since.
     pub fn discard_corrupt(&self, key: &str, location: &ValueLocation) {
-        let location = Location {
-            drive: location.info.drive,
-            segment: Arc::clone(&location.segment),
-            offset: location.entry_offset,
-            value_len: location.info.value_len,
-            value_crc: location.info.value_crc,
-            write_time_ms: location.info.write_time_ms,
-        };
+        let location = Location::new(
+            location.info.drive,
+            Arc::clone(&location.segment),
+            location.entry_offset,
+            location.info.value_len,
+            location.info.value_crc,
+            location.info.write_time_ms,
+        );
         self.forget(key, &location);
     }
 
@@ -676,7 +882,12 @@ impl KvStore {
             let mut writer_slot = state.writer.lock();
             self.append_locked(state, &mut writer_slot, key, EntryValue::Bytes(&[]), now_ms, true)?;
         }
-        self.forget(key, &location);
+        if self.forget(key, &location) {
+            state
+                .pending_frees
+                .lock()
+                .push((location.segment.id(), (location.offset, entry_footprint(location.value_len), 1)));
+        }
         Ok(true)
     }
 
@@ -851,14 +1062,14 @@ mod tests {
         assert_eq!(store.put(0, "a", &value(9, 10_000), 7).expect("put"), PutOutcome::Exists);
         assert_eq!(store.segments(0)[0].live_bytes, offset_before, "an existing key writes nothing");
 
-        assert_eq!(store.get("a").expect("get").expect("hit").as_slice(), &value(1, 10_000)[..]);
-        assert_eq!(store.get("b").expect("get").expect("hit").as_slice(), &value(2, 3)[..]);
-        assert!(store.get("missing").expect("get").is_none());
+        assert_eq!(store.get("a", 0).expect("get").expect("hit").as_slice(), &value(1, 10_000)[..]);
+        assert_eq!(store.get("b", 0).expect("get").expect("hit").as_slice(), &value(2, 3)[..]);
+        assert!(store.get("missing", 0).expect("get").is_none());
         assert_eq!(store.head("b").map(|info| (info.drive, info.value_len)), Some((1, 3)));
 
         assert!(store.delete("a", 8).expect("delete"));
         assert!(!store.delete("a", 9).expect("delete"));
-        assert!(store.get("a").expect("get").is_none());
+        assert!(store.get("a", 0).expect("get").is_none());
         assert_eq!(store.len(), 1);
     }
 
@@ -875,7 +1086,7 @@ mod tests {
         assert!(segments.len() >= 4, "{segments:?}");
         assert!(segments[..segments.len() - 1].iter().all(|segment| segment.sealed));
         for i in 0..20u8 {
-            let read = store.get(&format!("k{i:02}")).expect("get").expect("hit");
+            let read = store.get(&format!("k{i:02}"), 0).expect("get").expect("hit");
             assert_eq!(read.as_slice(), &value(i, 40_000)[..]);
         }
         assert_eq!(store.prefix_query(["k00", "k01", "k02", "zz", "k03"]), 3);
@@ -940,9 +1151,9 @@ mod tests {
         assert_eq!(report.entries, 11);
         assert!(report.resealed >= 2, "{report:?}");
         assert_eq!(store.len(), 11);
-        assert!(store.get("k11").expect("get").is_none(), "the torn entry is gone");
+        assert!(store.get("k11", 0).expect("get").is_none(), "the torn entry is gone");
         for i in 0..11u8 {
-            let read = store.get(&format!("k{i:02}")).expect("get").expect("hit");
+            let read = store.get(&format!("k{i:02}"), 0).expect("get").expect("hit");
             assert_eq!(read.as_slice(), &value(i, 30_000)[..]);
         }
         // New writes go to new segments after the recovered ones.
@@ -978,14 +1189,14 @@ mod tests {
         let (store, report) = open(&dirs);
         assert_eq!(report.tombstones, 3, "{report:?}");
         assert_eq!(store.len(), 10);
-        assert!(store.get("k00").expect("get").is_none(), "a delete survives restart");
-        assert!(store.get("k11").expect("get").is_none());
+        assert!(store.get("k00", 0).expect("get").is_none(), "a delete survives restart");
+        assert!(store.get("k11", 0).expect("get").is_none());
         assert_eq!(
-            store.get("k05").expect("get").expect("rewritten").as_slice(),
+            store.get("k05", 0).expect("get").expect("rewritten").as_slice(),
             &value(99, 10)[..],
             "a put after the delete wins"
         );
-        assert_eq!(store.get("k03").expect("get").expect("kept").as_slice(), &value(3, 40_000)[..]);
+        assert_eq!(store.get("k03", 0).expect("get").expect("kept").as_slice(), &value(3, 40_000)[..]);
     }
 
     #[test]
@@ -1000,7 +1211,7 @@ mod tests {
             .expect("open");
         std::os::unix::fs::FileExt::write_all_at(&file, &[0x11], location.offset + 4096 + 777).expect("flip");
 
-        assert!(store.get("k").expect("get").is_none());
+        assert!(store.get("k", 0).expect("get").is_none());
         assert!(!store.contains("k"));
     }
 
@@ -1033,7 +1244,7 @@ mod tests {
             };
             assert_eq!(store.put_value(0, "pieced", written, 1).expect("put"), PutOutcome::Written);
             assert_eq!(store.put_value(0, "pieced", written, 2).expect("put"), PutOutcome::Exists);
-            assert_eq!(store.get("pieced").expect("get").expect("hit").as_slice(), &long[..]);
+            assert_eq!(store.get("pieced", 0).expect("get").expect("hit").as_slice(), &long[..]);
             // An ordinary put after it lands behind the pieced entry.
             store.put(0, "after", &value(8, 50), 3).expect("put");
             let empty = EntryValue::Pieces {
@@ -1045,9 +1256,9 @@ mod tests {
         }
         let (store, report) = open(&dirs);
         assert_eq!(report.entries, 3, "{report:?}");
-        assert_eq!(store.get("pieced").expect("get").expect("hit").as_slice(), &long[..]);
-        assert_eq!(store.get("after").expect("get").expect("hit").as_slice(), &value(8, 50)[..]);
-        assert!(store.get("empty").expect("get").expect("hit").is_empty());
+        assert_eq!(store.get("pieced", 0).expect("get").expect("hit").as_slice(), &long[..]);
+        assert_eq!(store.get("after", 0).expect("get").expect("hit").as_slice(), &value(8, 50)[..]);
+        assert!(store.get("empty", 0).expect("get").expect("hit").is_empty());
     }
 
     #[test]
@@ -1081,22 +1292,22 @@ mod tests {
         let (store, _) = open(&drives(root.path(), 1));
         store.put(0, "k", &value(4, 20_000), 1).expect("put");
         store.put(0, "other", &value(5, 300), 2).expect("put");
-        let location = store.locate_value("k").expect("present");
+        let location = store.locate_value("k", 0).expect("present");
         assert_eq!(location.info, store.head("k").expect("head"));
         assert_eq!(location.value_offset() % crate::BLOCK_SIZE as u64, 0, "values start on a block");
         let mut read = vec![0u8; 20_000];
         std::os::unix::fs::FileExt::read_exact_at(location.file().as_ref(), &mut read, location.value_offset()).expect("read");
         assert_eq!(read, value(4, 20_000));
-        assert!(store.locate_value("missing").is_none());
+        assert!(store.locate_value("missing", 0).is_none());
 
         // A rewrite after a delete moves the key: discarding the old location
         // must not drop the new value.
         assert!(store.delete("k", 3).expect("delete"));
         store.put(0, "k", &value(6, 100), 4).expect("put");
         store.discard_corrupt("k", &location);
-        assert_eq!(store.get("k").expect("get").expect("kept").as_slice(), &value(6, 100)[..]);
+        assert_eq!(store.get("k", 0).expect("get").expect("kept").as_slice(), &value(6, 100)[..]);
 
-        let current = store.locate_value("k").expect("present");
+        let current = store.locate_value("k", 0).expect("present");
         store.discard_corrupt("k", &current);
         assert!(!store.contains("k"), "the reader's location is discarded");
         assert!(store.contains("other"));
@@ -1115,7 +1326,7 @@ mod tests {
 
         let removed = store.drop_segment(0, first.id).expect("drop");
         assert_eq!(removed, first.entries);
-        assert!(store.get("k0").expect("get").is_none());
+        assert!(store.get("k0", 0).expect("get").is_none());
         assert!(!in_flight.segment.path().exists(), "the file is unlinked");
         // The read that located the entry before the drop still completes.
         let read = in_flight
@@ -1173,29 +1384,211 @@ mod tests {
     }
 
     #[test]
-    fn eviction_drops_oldest_sealed_segments_down_to_the_low_watermark() {
+    fn capacity_eviction_frees_least_recently_used_entries_down_to_the_low_watermark() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        {
+            let (store, _) = open(&dirs);
+            fill(&store, 6);
+            let policy = CapacityPolicy::default();
+            let fs = FakeFs::new();
+
+            fs.set(&dirs[0], 0.75);
+            assert_eq!(store.evict(&fs, &policy, 1_000).expect("evict"), EvictionReport::default());
+
+            // 85% of ten segments; below 70% takes nine 45056-byte entries:
+            // all of the first segment, then the first four of the second.
+            fs.set(&dirs[0], 0.85);
+            let report = store.evict(&fs, &policy, 1_000).expect("evict");
+            assert_eq!((report.capacity_entries, report.keys_removed), (9, 9));
+            assert_eq!(report.dropped_segments, 1, "the emptied segment is unlinked");
+            #[cfg(target_os = "linux")]
+            assert_eq!(report.punched_bytes, 4 * 45_056, "four neighbours, one punch");
+            assert!(report.full_drives.is_empty());
+            assert!(!store.contains("s0e0") && !store.contains("s0e4"));
+            assert!(!store.contains("s1e0") && !store.contains("s1e3"));
+            assert_eq!(
+                store.get("s1e4", 0).expect("get").expect("kept").as_slice(),
+                &value(4, 40_000)[..],
+                "an entry next to punched ones reads back intact"
+            );
+            assert!(store.contains("s2e0") && store.contains("s5e4"));
+            assert!(
+                store.segments(0).iter().any(|segment| !segment.sealed),
+                "the open segment is never evicted"
+            );
+        }
+        let (store, report) = open(&dirs);
+        #[cfg(target_os = "linux")]
+        assert_eq!(report.punched, 4, "{report:?}");
+        assert!(!store.contains("s1e0") && !store.contains("s1e3"), "punched entries stay gone");
+        assert!(store.get("s1e4", 0).expect("get").is_some());
+    }
+
+    #[test]
+    fn capacity_eviction_keeps_entries_that_are_read() {
         let root = tempfile::tempdir().expect("tempdir");
         let dirs = drives(root.path(), 1);
         let (store, _) = open(&dirs);
-        fill(&store, 6);
-        let policy = CapacityPolicy::default();
+        fill(&store, 6); // written at 100 .. 600; the last segment stays open
+        // A read keeps one entry of the oldest segment; checks that do not
+        // read the value leave the second segment least recently used.
+        assert!(store.get("s0e2", 5_000).expect("get").is_some());
+        assert!(store.head("s1e0").is_some() && store.contains("s1e1"));
+        assert_eq!(store.prefix_query(["s1e0", "s1e1"]), 2);
+        assert!(!store.list("s1", None, None, 10).is_empty());
         let fs = FakeFs::new();
-
-        fs.set(&dirs[0], 0.75);
-        assert_eq!(store.evict(&fs, &policy, 1_000).expect("evict"), EvictionReport::default());
-
-        // 85% of ten segments: drop oldest until below 70% (two segments).
         fs.set(&dirs[0], 0.85);
-        let report = store.evict(&fs, &policy, 1_000).expect("evict");
-        assert_eq!(report.capacity_segments, 2);
-        assert_eq!(report.keys_removed, 10);
-        assert!(report.full_drives.is_empty());
-        assert!(!store.contains("s0e0") && !store.contains("s1e4"));
-        assert!(store.contains("s2e0") && store.contains("s5e4"));
-        assert!(
-            store.segments(0).iter().any(|segment| !segment.sealed),
-            "the open segment is never evicted"
+        let report = store.evict(&fs, &CapacityPolicy::default(), 6_000).expect("evict");
+        assert_eq!(report.capacity_entries, 9);
+        assert_eq!(report.dropped_segments, 1, "the second segment is emptied");
+        assert_eq!(
+            store.get("s0e2", 0).expect("get").expect("kept").as_slice(),
+            &value(2, 40_000)[..],
+            "the read entry stays"
         );
+        assert!(!store.contains("s0e0") && !store.contains("s0e4"));
+        assert!(!store.contains("s1e0") && !store.contains("s1e4"));
+        assert!(store.contains("s2e0"));
+    }
+
+    #[test]
+    fn max_age_counts_from_the_last_read() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        fill(&store, 3); // written at 100, 200, 300; the last stays open
+        assert!(store.locate_value("s0e1", 1_500).is_some());
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.10);
+        let policy = CapacityPolicy {
+            max_age_ms: Some(1_000),
+            ..CapacityPolicy::default()
+        };
+        let report = store.evict(&fs, &policy, 1_250).expect("evict");
+        assert_eq!((report.aged_entries, report.dropped_segments), (9, 1));
+        assert!(store.contains("s0e1"), "read at 1500, idle for less than 1000 ms");
+        assert!(!store.contains("s0e0"), "written at 100 and never read");
+        assert!(!store.contains("s1e0"), "idle since its write at 200");
+        assert!(store.contains("s2e0"), "the open segment was written at 300");
+    }
+
+    #[test]
+    fn reads_refresh_the_last_access_at_most_once_a_second() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let last_access = |store: &KvStore| store.locate("k").expect("present").last_access_ms();
+        {
+            let (store, _) = open(&dirs);
+            store.put(0, "k", b"value", 100).expect("put");
+            assert_eq!(last_access(&store), 100, "seeded with the write time");
+            store.get("k", 500).expect("get");
+            assert_eq!(last_access(&store), 100, "within a second of the last update");
+            store.get("k", 1_100).expect("get");
+            assert_eq!(last_access(&store), 1_100);
+            store.locate_value("k", 1_500);
+            assert_eq!(last_access(&store), 1_100);
+            store.locate_value("k", 2_200);
+            assert_eq!(last_access(&store), 2_200);
+            store.head("k");
+            store.contains("k");
+            assert_eq!(last_access(&store), 2_200, "checks are not reads");
+        }
+        let (store, _) = open(&dirs);
+        assert_eq!(last_access(&store), 100, "recovery seeds the write time");
+    }
+
+    #[test]
+    fn deleted_entries_are_freed_by_the_next_pass() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        fill(&store, 2); // two segments of five entries, written at 100 and 200
+        // One entry in a third, open segment, which leaves room there for the
+        // tombstones the deletes append.
+        store.put(0, "s2e0", &value(0, 40_000), 300).expect("put");
+        for key in ["s0e0", "s0e1", "s0e2", "s0e3", "s0e4", "s1e1", "s1e2", "s2e0"] {
+            assert!(store.delete(key, 400).expect("delete"));
+        }
+        // No pressure and no age limit: only the deletes are freed.
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.10);
+        let report = store.evict(&fs, &CapacityPolicy::default(), 500).expect("evict");
+        assert_eq!(report.keys_removed, 0, "deletes are not evictions");
+        assert_eq!(report.deleted_freed, 7, "the open segment's delete waits for its seal");
+        assert_eq!(report.dropped_segments, 1, "every entry of the first segment was deleted");
+        #[cfg(target_os = "linux")]
+        assert_eq!(report.punched_bytes, 2 * 45_056, "two neighbours, one punch");
+        assert_eq!(
+            store.get("s1e3", 0).expect("get").expect("kept").as_slice(),
+            &value(3, 40_000)[..],
+            "an entry next to the freed ones reads back intact"
+        );
+
+        store.seal_open_segments(600).expect("seal");
+        let report = store.evict(&fs, &CapacityPolicy::default(), 700).expect("evict");
+        assert_eq!(report.deleted_freed, 1, "freed once its segment is sealed");
+        assert_eq!(report.dropped_segments, 1, "it held only tombstones besides the deleted entry");
+        let report = store.evict(&fs, &CapacityPolicy::default(), 800).expect("evict");
+        assert_eq!(report, EvictionReport::default(), "nothing is freed twice");
+    }
+
+    /// One sealed segment of 25 small entries (8 KiB each on disk), written
+    /// at 400, with every other entry from h01 to h19 deleted: ten ranges
+    /// that cannot merge.
+    fn deleted_scattered(store: &KvStore) {
+        for i in 0..25 {
+            store.put(0, &format!("h{i:02}"), &value(i as u8, 4_000), 400).expect("put");
+        }
+        store.seal_open_segments(400).expect("seal");
+        for i in (1..20).step_by(2) {
+            assert!(store.delete(&format!("h{i:02}"), 450).expect("delete"));
+        }
+    }
+
+    #[test]
+    fn punches_in_a_recently_read_segment_are_paced() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        deleted_scattered(&store);
+        assert!(store.get("h00", 10_000).expect("get").is_some());
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.10);
+        let policy = CapacityPolicy::default();
+
+        // Read 500 ms ago: eight punches now, two left for later passes.
+        let report = store.evict(&fs, &policy, 10_500).expect("evict");
+        assert_eq!((report.deleted_freed, report.deferred_punches), (8, 2));
+        #[cfg(target_os = "linux")]
+        assert_eq!(report.punched_bytes, 8 * 8_192);
+        // Still hot: two more, none deferred.
+        let report = store.evict(&fs, &policy, 11_000).expect("evict");
+        assert_eq!((report.deleted_freed, report.deferred_punches), (2, 0));
+        assert_eq!(store.evict(&fs, &policy, 20_000).expect("evict"), EvictionReport::default());
+        assert_eq!(store.get("h00", 0).expect("get").expect("kept").as_slice(), &value(0, 4_000)[..]);
+    }
+
+    #[test]
+    fn a_drive_above_the_emergency_watermark_frees_hot_segments_at_once() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        // Three older segments eviction can take the space from first...
+        fill(&store, 3);
+        store.seal_open_segments(50).expect("seal");
+        // ...and the hot segment with its ten scattered deletes.
+        deleted_scattered(&store);
+        assert!(store.get("h00", 10_000).expect("get").is_some());
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.95);
+        // Below 70% takes fifteen 45056-byte entries: the three older
+        // segments, emptied and unlinked. The hot segment keeps its live
+        // entries, and its deletes are all punched at once.
+        let report = store.evict(&fs, &CapacityPolicy::default(), 10_500).expect("evict");
+        assert_eq!((report.capacity_entries, report.dropped_segments), (15, 3));
+        assert_eq!((report.deleted_freed, report.deferred_punches), (10, 0), "no pacing in an emergency");
+        assert!(store.contains("h00") && store.contains("h02"));
     }
 
     #[test]
@@ -1215,7 +1608,7 @@ mod tests {
         assert!(store.is_full(0));
         assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
         assert_eq!(store.put(0, "only", b"x", 11).expect("existing key"), PutOutcome::Exists);
-        assert!(store.get("only").expect("get").is_some(), "reads continue");
+        assert!(store.get("only", 0).expect("get").is_some(), "reads continue");
         assert_eq!(store.replenish_spares(2).expect("spares"), 0, "a full drive gets no spares");
 
         fs.set(&dirs[0], 0.50);
@@ -1224,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn aged_segments_are_dropped_even_with_space_left() {
+    fn idle_entries_are_evicted_even_with_space_left() {
         let root = tempfile::tempdir().expect("tempdir");
         let dirs = drives(root.path(), 1);
         let (store, _) = open(&dirs);
@@ -1237,12 +1630,12 @@ mod tests {
         };
 
         let report = store.evict(&fs, &policy, 1_150).expect("evict");
-        assert_eq!(report.aged_segments, 1, "only the segment written at 100 is older than 1000 ms");
+        assert_eq!((report.aged_entries, report.dropped_segments), (5, 1), "only entries written at 100");
         assert!(!store.contains("s0e0") && store.contains("s1e0"));
 
         // Much later the idle open segment is sealed and ages out too.
         let report = store.evict(&fs, &policy, 10_000).expect("evict");
-        assert_eq!(report.aged_segments, 2);
+        assert_eq!((report.aged_entries, report.dropped_segments), (10, 2));
         assert!(store.is_empty());
         assert!(store.segments(0).is_empty());
     }
@@ -1264,7 +1657,7 @@ mod tests {
         assert_eq!(report.empty_removed, 3, "{report:?}");
         assert_eq!(report.resealed, 1);
         assert_eq!(count_files(), 1);
-        assert!(store.get("k").expect("get").is_some());
+        assert!(store.get("k", 0).expect("get").is_some());
     }
 
     #[test]

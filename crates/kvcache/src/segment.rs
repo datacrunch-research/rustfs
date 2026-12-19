@@ -214,6 +214,49 @@ impl SegmentFile {
         offset + BLOCK
     }
 
+    /// Whether the entry at `offset` still holds data: `false` once eviction
+    /// punched it out. Filesystems that do not report holes count every
+    /// range as data.
+    pub fn holds_data(&self, offset: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match rustix::fs::seek(&*self.file, rustix::fs::SeekFrom::Data(offset)) {
+                Ok(data) => data == offset,
+                // No data at or after `offset`: the rest of the file is a hole.
+                Err(err) if err == rustix::io::Errno::NXIO => false,
+                Err(_) => true,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = offset;
+            true
+        }
+    }
+
+    /// Frees the blocks of `[offset, offset + len)` (whole blocks) without
+    /// changing the file's size or any other entry's offset. Readers of the
+    /// range then see zeros, which fail the entry's checksum. Returns
+    /// `false` where the filesystem cannot punch holes.
+    pub fn punch(&self, offset: u64, len: u64) -> KvResult<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            // Punching needs a writable descriptor; readers keep theirs.
+            let file = OpenOptions::new().write(true).open(&self.path)?;
+            let flags = rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE;
+            match rustix::fs::fallocate(&file, flags, offset, len) {
+                Ok(()) => Ok(true),
+                Err(err) if err == rustix::io::Errno::OPNOTSUPP => Ok(false),
+                Err(err) => Err(std::io::Error::from(err).into()),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(false)
+        }
+    }
+
     pub fn id(&self) -> SegmentId {
         self.id
     }

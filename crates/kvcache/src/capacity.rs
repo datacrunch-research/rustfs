@@ -84,8 +84,9 @@ impl Watermarks {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CapacityPolicy {
     pub watermarks: Watermarks,
-    /// Drop segments whose newest entry is older than this, even with space
-    /// left. `None` keeps entries until capacity requires dropping them.
+    /// Drop segments that nothing has written to or read from for longer than
+    /// this, even with space left. `None` keeps entries until capacity
+    /// requires dropping them.
     pub max_age_ms: Option<u64>,
 }
 

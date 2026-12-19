@@ -16,17 +16,28 @@
 //!
 //! cargo run --release -p rustfs-kvcache --example kvcache_bench -- \
 //!     --dirs /mnt/d1,/mnt/d2 --value-bytes 901120 --count 20000 --threads 16 [--direct] [--segment-mib 1024]
+//!     [--punch-secs 20 [--punch-segments 2] [--punch-per-pass 8]]
 //!
 //! Phases: write (threads spread over drives), seal, random reads (checksum
 //! verified), index lookups, prefix queries, reopen (index rebuild), and
 //! dropping every sealed segment (eviction). Each phase prints one line.
+//!
+//! With `--punch-secs N`, a phase before the final eviction measures what
+//! hole punching costs readers: readers read half the keys (the hot half)
+//! for N seconds, first alone, then while eviction, under constant capacity
+//! pressure, evicts the cold half and punches it out of the same segments.
+//! It prints read latency percentiles for both runs. `--punch-segments N`
+//! confines the hot keys to the N oldest segments, which eviction punches
+//! first, so readers and punches meet in the same files; `--punch-per-pass
+//! K` makes each pass evict about K entries, for a steady punch rate instead
+//! of bursts of the per-pass maximum.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
-use rustfs_kvcache::{KvStore, PutOutcome, StoreOptions};
+use rustfs_kvcache::{CapacityPolicy, DiskUsage, FsStats, KvStore, PutOutcome, StoreOptions};
 
 struct Args {
     dirs: Vec<PathBuf>,
@@ -36,6 +47,9 @@ struct Args {
     direct: bool,
     segment_bytes: u64,
     chain: usize,
+    punch_secs: u64,
+    punch_segments: usize,
+    punch_per_pass: u64,
 }
 
 fn parse_args() -> Args {
@@ -47,6 +61,9 @@ fn parse_args() -> Args {
         direct: false,
         segment_bytes: 1 << 30,
         chain: 1_000,
+        punch_secs: 0,
+        punch_segments: 0,
+        punch_per_pass: 0,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(flag) = iter.next() {
@@ -59,6 +76,9 @@ fn parse_args() -> Args {
             "--segment-mib" => args.segment_bytes = value().parse::<u64>().expect("--segment-mib") << 20,
             "--chain" => args.chain = value().parse().expect("--chain"),
             "--direct" => args.direct = true,
+            "--punch-secs" => args.punch_secs = value().parse().expect("--punch-secs"),
+            "--punch-segments" => args.punch_segments = value().parse().expect("--punch-segments"),
+            "--punch-per-pass" => args.punch_per_pass = value().parse().expect("--punch-per-pass"),
             other => panic!("unknown flag {other}"),
         }
     }
@@ -154,7 +174,10 @@ fn main() {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
-            let value = store.get(&key(state % args.count)).expect("get").expect("stored key");
+            let value = store
+                .get(&key(state % args.count), now_ms())
+                .expect("get")
+                .expect("stored key");
             assert_eq!(value.len(), args.value_bytes);
             i += args.threads;
         }
@@ -210,6 +233,10 @@ fn main() {
         recovery.segments, recovery.entries, recovery.resealed, recovery.empty_removed
     );
 
+    if args.punch_secs > 0 {
+        punch_phase(&store, &args);
+    }
+
     // Evict everything: drop every sealed segment.
     let started = Instant::now();
     let mut dropped = 0u64;
@@ -224,4 +251,135 @@ fn main() {
     }
     report("drop", segments, segments * args.segment_bytes, started);
     println!("drop       keys_removed={dropped} remaining={}", store.len());
+}
+
+/// Reports every drive 85% full of `total` bytes: above the high watermark,
+/// so each pass evicts until its estimate drops below 70%, which takes
+/// about `0.15 * total` bytes of entries (or the per-pass maximum).
+struct Pressure {
+    total: u64,
+}
+
+impl FsStats for Pressure {
+    fn usage(&self, _dir: &Path) -> std::io::Result<DiskUsage> {
+        Ok(DiskUsage {
+            total_bytes: self.total,
+            available_bytes: self.total / 100 * 15,
+        })
+    }
+}
+
+/// Reads hot keys on `threads` threads for `secs`, optionally while another
+/// thread runs eviction passes; returns read latencies in microseconds and,
+/// with eviction, the entries evicted and bytes punched.
+fn timed_reads(store: &KvStore, args: &Args, hot: &[String], pressure: Option<&Pressure>) -> (Vec<u64>, usize, u64) {
+    let stop = AtomicBool::new(false);
+    let (mut evicted, mut punched) = (0usize, 0u64);
+    let mut latencies = Vec::new();
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..args.threads)
+            .map(|thread| {
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut state = thread.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                    let mut samples = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        let started = Instant::now();
+                        let read = store.get(&hot[(state % hot.len() as u64) as usize], now_ms()).expect("get");
+                        if read.is_some() {
+                            samples.push(started.elapsed().as_micros() as u64);
+                        }
+                    }
+                    samples
+                })
+            })
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(args.punch_secs);
+        let policy = CapacityPolicy::default();
+        while Instant::now() < deadline {
+            if let Some(pressure) = pressure {
+                let report = store.evict(pressure, &policy, now_ms()).expect("evict");
+                evicted += report.keys_removed;
+                punched += report.punched_bytes;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            latencies.extend(reader.join().expect("reader"));
+        }
+    });
+    latencies.sort_unstable();
+    (latencies, evicted, punched)
+}
+
+fn punch_phase(store: &KvStore, args: &Args) {
+    // Half the keys, picked by a hash so writer threads and segments mix
+    // both halves, are hot: reading them first makes eviction take the cold
+    // keys in between, inside the segments the readers keep reading. With
+    // `--punch-segments`, only keys in the oldest segments are hot.
+    let oldest: Vec<_> = (0..store.drive_count() as u16)
+        .flat_map(|drive| store.segments(drive))
+        .filter(|segment| segment.sealed)
+        .map(|segment| (segment.drive, segment.id))
+        .take(if args.punch_segments == 0 {
+            usize::MAX
+        } else {
+            args.punch_segments
+        })
+        .collect();
+    let hot: Vec<String> = (0..args.count)
+        .filter(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 63 == 0)
+        .map(key)
+        .filter(|key| {
+            store
+                .head(key)
+                .is_some_and(|info| oldest.contains(&(info.drive, info.segment)))
+        })
+        .collect();
+    for key in &hot {
+        store.get(key, now_ms()).expect("get");
+    }
+    std::thread::sleep(Duration::from_millis(1_100));
+    for key in &hot {
+        store.get(key, now_ms()).expect("get");
+    }
+    let footprint = (args.value_bytes as u64).div_ceil(4096) * 4096 + 4096;
+    let pressure = Pressure {
+        total: if args.punch_per_pass == 0 {
+            1 << 40
+        } else {
+            // Just under K entries' worth for 15%, so a pass evicts K.
+            args.punch_per_pass * footprint * 100 / 15 - 1
+        },
+    };
+    println!(
+        "punch      hot_keys={} hot_segments={} per_pass={}",
+        hot.len(),
+        oldest.len(),
+        if args.punch_per_pass == 0 {
+            "max".to_owned()
+        } else {
+            args.punch_per_pass.to_string()
+        }
+    );
+    let percentile = |latencies: &[u64], p: f64| latencies[((latencies.len() as f64 - 1.0) * p) as usize];
+    let (baseline, _, _) = timed_reads(store, args, &hot, None);
+    let (punched_run, evicted, punched) = timed_reads(store, args, &hot, Some(&pressure));
+    let baseline_p99 = percentile(&baseline, 0.99);
+    for (phase, latencies, evicted, punched) in [("read", &baseline, 0, 0), ("read+punch", &punched_run, evicted, punched)] {
+        println!(
+            "{phase:<10} reads={} p50_us={} p99_us={} p999_us={} max_us={} over_baseline_p99={} evicted={evicted} punched_mib={}",
+            latencies.len(),
+            percentile(latencies, 0.5),
+            percentile(latencies, 0.99),
+            percentile(latencies, 0.999),
+            latencies.last().copied().unwrap_or(0),
+            latencies.iter().filter(|latency| **latency > baseline_p99).count(),
+            punched >> 20
+        );
+    }
 }
