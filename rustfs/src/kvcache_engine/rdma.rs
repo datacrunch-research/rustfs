@@ -34,7 +34,7 @@ use crc_fast::CrcAlgorithm;
 use futures::StreamExt;
 use rustfs_bucket_engine::{EngineError, EngineResult, RdmaTransfer};
 use rustfs_kvcache::{BLOCK_SIZE, KvStore, ValueLocation};
-use rustfs_nixl::{ChunkReadTarget, NixlServer, RdmaToken};
+use rustfs_nixl::{ChunkReadTarget, NixlServer, RdmaToken, StagingChunk};
 use rustfs_uring::UringDriver;
 use tracing::warn;
 
@@ -82,6 +82,10 @@ const STAGING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Staging chunks one read keeps in flight, so copying the next chunk and
 /// the RDMA writes of earlier ones overlap instead of running one by one.
 const PUSH_CHUNKS_IN_FLIGHT: usize = 4;
+
+/// RDMA reads one write keeps in flight while it pulls a value from the
+/// client into its reserved staging chunks.
+const PULL_CHUNKS_IN_FLIGHT: usize = 4;
 
 fn transport_error(err: impl std::fmt::Display) -> EngineError {
     EngineError::Unavailable(format!("RDMA transfer failed: {err}"))
@@ -210,6 +214,61 @@ impl Client {
         Ok(Some(moved))
     }
 
+    /// Reads `len` bytes at `offset` of the client's buffer (a value to
+    /// store) into staging chunks, several RDMA reads in flight, and
+    /// zero-pads the last chunk to the next block, so the chunks can be
+    /// written to a segment as they are (`EntryValue::Pieces`) instead of
+    /// being copied into one buffer. Returns the chunks in order and the
+    /// value's CRC32C. All the chunks are reserved at once, so writes that
+    /// compete for the pool never hold some while waiting for the rest.
+    /// `Ok(None)` when the chunks cannot be written as they are (a chunk
+    /// size that is not a multiple of the block, or a value larger than the
+    /// pool); the caller then pulls into one buffer.
+    pub(super) async fn pull_chunks(&self, key: &str, offset: u64, len: u64) -> EngineResult<Option<(Vec<StagingChunk>, u32)>> {
+        let chunk_bytes = self.server.chunk_bytes().max(1);
+        let value_len = usize::try_from(len).map_err(|_| EngineError::InvalidRequest("value length".to_owned()))?;
+        let count = value_len.div_ceil(chunk_bytes);
+        if !chunk_bytes.is_multiple_of(BLOCK_SIZE) || count > self.server.total_chunks() {
+            return Ok(None);
+        }
+        self.check_window(offset, len)?;
+        let chunks = self
+            .server
+            .reserve_many(count, STAGING_TIMEOUT)
+            .await
+            .map_err(transport_error)?;
+        let (server, token) = (&self.server, &self.token);
+        let mut reads = futures::stream::iter(chunks.into_iter().enumerate().map(|(index, chunk)| async move {
+            let start = index * chunk_bytes;
+            let piece = chunk_bytes.min(value_len - start);
+            let mut chunk = server
+                .read_from_client_owned(key, token, offset + start as u64, piece, chunk)
+                .await
+                .map_err(transport_error)?;
+            let crc = crc_fast::checksum(CrcAlgorithm::Crc32Iscsi, chunk.staged().map_err(transport_error)?);
+            // The block padding after the value must be zeros on disk.
+            let padding = piece.next_multiple_of(BLOCK_SIZE) - piece;
+            if padding > 0 {
+                chunk.spare_mut().map_err(transport_error)?[..padding].fill(0);
+                chunk.advance(padding).map_err(transport_error)?;
+            }
+            Ok::<_, EngineError>((start, piece, crc, chunk))
+        }))
+        .buffer_unordered(PULL_CHUNKS_IN_FLIGHT);
+        let mut done = Vec::with_capacity(count);
+        while let Some(read) = reads.next().await {
+            done.push(read?);
+        }
+        done.sort_unstable_by_key(|(start, ..)| *start);
+        let mut crc = crc_fast::checksum(CrcAlgorithm::Crc32Iscsi, &[]);
+        let mut chunks = Vec::with_capacity(count);
+        for (_, piece, piece_crc, chunk) in done {
+            crc = crc_fast::checksum_combine(CrcAlgorithm::Crc32Iscsi, crc, piece_crc, piece as u64);
+            chunks.push(chunk);
+        }
+        Ok(Some((chunks, crc as u32)))
+    }
+
     /// Reads `len` bytes at `offset` of the client's buffer (a value to store).
     pub(super) async fn pull(&self, key: &str, offset: u64, len: u64) -> EngineResult<Vec<u8>> {
         self.check_window(offset, len)?;
@@ -233,16 +292,4 @@ impl Client {
 /// Writes `value` into the client's buffer; returns the bytes moved.
 pub(super) async fn push(key: &str, transfer: &RdmaTransfer, value: &[u8]) -> EngineResult<u64> {
     Client::new(transfer)?.push(key, 0, value).await
-}
-
-/// Reads the whole client buffer (the value to store).
-pub(super) async fn pull(key: &str, transfer: &RdmaTransfer, max_bytes: u64) -> EngineResult<Vec<u8>> {
-    let client = Client::new(transfer)?;
-    if client.buffer_len() > max_bytes {
-        return Err(EngineError::InvalidRequest(format!(
-            "value of {} bytes exceeds the {max_bytes}-byte limit",
-            client.buffer_len()
-        )));
-    }
-    client.pull(key, 0, client.buffer_len()).await
 }

@@ -39,6 +39,8 @@ use rustfs_bucket_engine::{
     EngineObjectOperation, EngineResult, ListPage, ListPageBuilder, ListQuery, NodeEnvironment, ObjectWriteMeta, OperationAction,
     OperationName, RdmaTransfer,
 };
+#[cfg(all(feature = "nixl", target_os = "linux"))]
+use rustfs_kvcache::EntryValue;
 use rustfs_kvcache::{EntryInfo, KvError, KvStore, ListItem, PutOutcome, StatvfsFs};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -617,29 +619,90 @@ impl KvCacheEngine {
         client: &rdma::Client,
         writes: Vec<(u16, WriteItem)>,
     ) -> EngineResult<Vec<WriteResult>> {
-        let state = self.bucket(bucket)?;
-        Ok(futures::stream::iter(writes.into_iter().map(|(drive, item)| {
-            let state = Arc::clone(&state);
-            async move {
-                if state.store.contains(&item.key) {
-                    return WriteResult::Exists;
-                }
-                let Some(offset) = item.offset else {
-                    return WriteResult::Error(format!("item {} has no offset in the client buffer", item.key));
-                };
-                let value = match client.pull(&item.key, offset, item.size).await {
-                    Ok(value) => value,
-                    Err(err) => return WriteResult::Error(err.to_string()),
-                };
-                match tokio::task::spawn_blocking(move || state.store.put(drive, &item.key, &value, now_ms())).await {
-                    Ok(result) => write_result(result),
-                    Err(err) => WriteResult::Error(join_error(err).to_string()),
-                }
+        self.bucket(bucket)?;
+        Ok(futures::stream::iter(writes.into_iter().map(|(drive, item)| async move {
+            let Some(offset) = item.offset else {
+                return WriteResult::Error(format!("item {} has no offset in the client buffer", item.key));
+            };
+            match self.pull_local(bucket, client, drive, &item.key, offset, item.size).await {
+                Ok(result) => write_result(result),
+                Err(err) => WriteResult::Error(err.to_string()),
             }
         }))
         .buffered(RDMA_BATCH_KEYS_IN_FLIGHT)
         .collect()
         .await)
+    }
+
+    /// Pulls `len` bytes at `offset` of the client's buffer and stores them
+    /// as `key` on this node's `drive`, written to the segment straight from
+    /// the staging chunks the RDMA reads filled (else copied into one buffer
+    /// first). A key that is already stored is answered without moving its
+    /// value, as writes of an existing key are no-ops. The outer error is the
+    /// transfer's, the inner one the store's.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn pull_local(
+        &self,
+        bucket: &BucketContext,
+        client: &rdma::Client,
+        drive: u16,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> EngineResult<Result<PutOutcome, KvError>> {
+        let state = self.bucket(bucket)?;
+        if state.store.contains(key) {
+            return Ok(Ok(PutOutcome::Exists));
+        }
+        if len > MAX_RDMA_VALUE_BYTES {
+            return Err(EngineError::InvalidRequest(format!(
+                "value of {len} bytes exceeds the {MAX_RDMA_VALUE_BYTES}-byte limit"
+            )));
+        }
+        let key = key.to_owned();
+        if let Some((chunks, crc)) = client.pull_chunks(&key, offset, len).await? {
+            return tokio::task::spawn_blocking(move || {
+                let pieces = chunks
+                    .iter()
+                    .map(|chunk| chunk.staged())
+                    .collect::<Result<Vec<&[u8]>, _>>()
+                    .map_err(|err| KvError::Corrupt(err.to_string()))?;
+                state.store.put_value(
+                    drive,
+                    &key,
+                    EntryValue::Pieces {
+                        len,
+                        crc,
+                        pieces: &pieces,
+                    },
+                    now_ms(),
+                )
+            })
+            .await
+            .map_err(join_error);
+        }
+        let value = client.pull(&key, offset, len).await?;
+        tokio::task::spawn_blocking(move || state.store.put(drive, &key, &value, now_ms()))
+            .await
+            .map_err(join_error)
+    }
+
+    /// Stores the client's whole buffer as `key` on this node's `drive` and
+    /// reports the stored entry.
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn pull_local_entry(
+        &self,
+        bucket: &BucketContext,
+        transfer: &RdmaTransfer,
+        drive: u16,
+        key: &str,
+    ) -> EngineResult<EngineObjectInfo> {
+        let client = rdma::Client::new(transfer)?;
+        self.pull_local(bucket, &client, drive, key, 0, client.buffer_len())
+            .await?
+            .map_err(store_error)?;
+        let info = self.bucket(bucket)?.store.head(key).ok_or(EngineError::NotFound)?;
+        Ok(object_info(key, &info))
     }
 
     /// RDMA `batch-read`: every owner pushes its keys' values into their
@@ -1032,10 +1095,7 @@ impl BucketEngine for KvCacheEngine {
         #[cfg(all(feature = "nixl", target_os = "linux"))]
         if let Some(transfer) = meta.rdma {
             return match self.owner(key)? {
-                Owner::Local(drive) => {
-                    let value = rdma::pull(key, &transfer, MAX_RDMA_VALUE_BYTES).await?;
-                    self.local_put(bucket, drive, key.to_owned(), Bytes::from(value)).await
-                }
+                Owner::Local(drive) => self.pull_local_entry(bucket, &transfer, drive, key).await,
                 Owner::Remote(node) => {
                     let request = self.rdma_request(key, &transfer);
                     let reply = self
@@ -1285,9 +1345,8 @@ impl BucketEngine for KvCacheEngine {
                     metadata: request.metadata,
                     buffer: request.buffer,
                 };
-                let value = rdma::pull(&request.key, &transfer, MAX_RDMA_VALUE_BYTES).await?;
-                let moved = value.len() as u64;
-                let info = self.local_put(bucket, drive, request.key, Bytes::from(value)).await?;
+                let moved = rdma::Client::new(&transfer)?.buffer_len();
+                let info = self.pull_local_entry(bucket, &transfer, drive, &request.key).await?;
                 wire::encode(
                     &RdmaReply {
                         entry: header_of(&info),

@@ -26,7 +26,7 @@ use crate::aligned::AlignedBuf;
 use crate::capacity::{CapacityPolicy, FsStats};
 use crate::error::{KvError, KvResult};
 use crate::format::{check_key, entry_footprint};
-use crate::segment::{SegmentFile, SegmentId, SegmentWriter, WriterOptions, scan_segment, segment_file_name};
+use crate::segment::{EntryValue, SegmentFile, SegmentId, SegmentWriter, WriterOptions, scan_segment, segment_file_name};
 
 const INDEX_SHARDS: usize = 64;
 const SEGMENT_SUFFIX: &str = ".seg";
@@ -482,6 +482,13 @@ impl KvStore {
 
     /// Stores `value` under `key` on `drive` unless the key is already stored.
     pub fn put(&self, drive: u16, key: &str, value: &[u8], now_ms: u64) -> KvResult<PutOutcome> {
+        self.put_value(drive, key, EntryValue::Bytes(value), now_ms)
+    }
+
+    /// [`Self::put`] for a value given as an [`EntryValue`], so a caller
+    /// holding the value in block-aligned pieces (for example RDMA staging
+    /// memory) writes it without copying it into one buffer first.
+    pub fn put_value(&self, drive: u16, key: &str, value: EntryValue<'_>, now_ms: u64) -> KvResult<PutOutcome> {
         check_key(key)?;
         let state = self
             .drives
@@ -493,9 +500,9 @@ impl KvStore {
         if state.full.load(Ordering::Acquire) {
             return Err(KvError::CacheFull { drive });
         }
-        if !SegmentWriter::fits_empty(key, value.len() as u64, self.options.segment_bytes) {
+        if !SegmentWriter::fits_empty(key, value.len(), self.options.segment_bytes) {
             return Err(KvError::ValueTooLarge {
-                len: value.len() as u64,
+                len: value.len(),
                 segment_bytes: self.options.segment_bytes,
             });
         }
@@ -511,14 +518,14 @@ impl KvStore {
             drive,
             segment: Arc::clone(&appended.file),
             offset: appended.offset,
-            value_len: value.len() as u64,
+            value_len: value.len(),
             value_crc: appended.value_crc,
             write_time_ms: now_ms,
         };
         let inserted = self.insert_if_absent(key, location);
         if inserted && let Some(info) = state.segments.write().get_mut(&appended.id) {
             info.keys.push(key.to_owned());
-            info.live_bytes += entry_footprint(value.len() as u64);
+            info.live_bytes += entry_footprint(value.len());
         }
         Ok(if inserted { PutOutcome::Written } else { PutOutcome::Exists })
     }
@@ -531,7 +538,7 @@ impl KvStore {
         state: &DriveState,
         writer_slot: &mut Option<SegmentWriter>,
         key: &str,
-        value: &[u8],
+        value: EntryValue<'_>,
         now_ms: u64,
         tombstone: bool,
     ) -> KvResult<Appended> {
@@ -559,7 +566,7 @@ impl KvStore {
             let offset = if tombstone {
                 writer.append_tombstone(key, now_ms)?
             } else {
-                writer.append(key, value, now_ms)?
+                writer.append_value(key, value, now_ms)?
             };
             match offset {
                 Some(offset) => {
@@ -667,7 +674,7 @@ impl KvStore {
         let state = &self.drives[usize::from(location.drive)];
         {
             let mut writer_slot = state.writer.lock();
-            self.append_locked(state, &mut writer_slot, key, &[], now_ms, true)?;
+            self.append_locked(state, &mut writer_slot, key, EntryValue::Bytes(&[]), now_ms, true)?;
         }
         self.forget(key, &location);
         Ok(true)
@@ -995,6 +1002,77 @@ mod tests {
 
         assert!(store.get("k").expect("get").is_none());
         assert!(!store.contains("k"));
+    }
+
+    /// Splits `value` into block-aligned pieces of at most `piece` bytes,
+    /// zero-padding the last one to the block, as RDMA staging chunks hold it.
+    fn pieces(value: &[u8], piece: usize) -> Vec<AlignedBuf> {
+        value
+            .chunks(piece)
+            .map(|chunk| {
+                let mut buf = AlignedBuf::zeroed(chunk.len());
+                buf[..chunk.len()].copy_from_slice(chunk);
+                buf
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_value_written_from_pieces_reads_back_and_survives_reopen() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let long = value(7, 3 * 8192 + 100);
+        {
+            let (store, _) = open(&dirs);
+            let bufs = pieces(&long, 8192);
+            let slices: Vec<&[u8]> = bufs.iter().map(|buf| &buf[..]).collect();
+            let written = EntryValue::Pieces {
+                len: long.len() as u64,
+                crc: crate::format::crc32c(&long),
+                pieces: &slices,
+            };
+            assert_eq!(store.put_value(0, "pieced", written, 1).expect("put"), PutOutcome::Written);
+            assert_eq!(store.put_value(0, "pieced", written, 2).expect("put"), PutOutcome::Exists);
+            assert_eq!(store.get("pieced").expect("get").expect("hit").as_slice(), &long[..]);
+            // An ordinary put after it lands behind the pieced entry.
+            store.put(0, "after", &value(8, 50), 3).expect("put");
+            let empty = EntryValue::Pieces {
+                len: 0,
+                crc: crate::format::crc32c(&[]),
+                pieces: &[],
+            };
+            assert_eq!(store.put_value(0, "empty", empty, 4).expect("put"), PutOutcome::Written);
+        }
+        let (store, report) = open(&dirs);
+        assert_eq!(report.entries, 3, "{report:?}");
+        assert_eq!(store.get("pieced").expect("get").expect("hit").as_slice(), &long[..]);
+        assert_eq!(store.get("after").expect("get").expect("hit").as_slice(), &value(8, 50)[..]);
+        assert!(store.get("empty").expect("get").expect("hit").is_empty());
+    }
+
+    #[test]
+    fn pieces_that_do_not_cover_the_padded_value_or_are_misaligned_are_refused() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let (store, _) = open(&drives(root.path(), 1));
+        let long = value(3, 10_000);
+        let crc = crate::format::crc32c(&long);
+        let bufs = pieces(&long, 8192);
+        let short: Vec<&[u8]> = vec![&bufs[0][..]];
+        let bad = EntryValue::Pieces {
+            len: long.len() as u64,
+            crc,
+            pieces: &short,
+        };
+        assert!(matches!(store.put_value(0, "k", bad, 1), Err(KvError::Corrupt(_))));
+        let shifted: Vec<&[u8]> = vec![&bufs[0][1..], &bufs[1][..]];
+        let bad = EntryValue::Pieces {
+            len: long.len() as u64,
+            crc,
+            pieces: &shifted,
+        };
+        assert!(matches!(store.put_value(0, "k", bad, 1), Err(KvError::Corrupt(_))));
+        assert!(!store.contains("k"), "nothing is written");
+        assert_eq!(store.segments(0).iter().map(|segment| segment.live_bytes).sum::<u64>(), 0);
     }
 
     #[test]
