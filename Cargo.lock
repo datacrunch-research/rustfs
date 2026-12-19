@@ -11335,6 +11335,7 @@ dependencies = [
 [[package]]
 name = "rustfs-uring"
 version = "0.3.0"
+source = "git+https://github.com/datacrunch-research/rustfs-uring.git?rev=37f610737e4e76c6b20519d703e774f0703aacf2#37f610737e4e76c6b20519d703e774f0703aacf2"
 dependencies = [
  "io-uring",
  "libc",
