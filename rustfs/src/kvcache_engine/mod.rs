@@ -43,7 +43,7 @@ use rustfs_bucket_engine::{
 use rustfs_kvcache::EntryValue;
 use rustfs_kvcache::{EntryInfo, KvError, KvStore, ListItem, PutOutcome, StatvfsFs};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::bucket_engine::peer::{PeerCall, call_peer};
 use batch::{
@@ -78,6 +78,7 @@ const RDMA_BATCH_KEYS_IN_FLIGHT: usize = 8;
 const RDMA_BYTES_RESPONSE_HEADER: &str = "x-rustfs-engine-rdma-bytes";
 
 const EVENT_KV_CACHE_MAINTENANCE: &str = "kv_cache_maintenance";
+const EVENT_KV_CACHE_DRIVE: &str = "kv_cache_drive";
 const LOG_COMPONENT_APP: &str = "app";
 const LOG_SUBSYSTEM_KV_CACHE: &str = "kv_cache";
 
@@ -90,7 +91,8 @@ fn now_ms() -> u64 {
 
 fn store_error(err: KvError) -> EngineError {
     match err {
-        KvError::CacheFull { .. } => EngineError::CacheFull,
+        // No local drive left to take a write: skipped like a full drive.
+        KvError::CacheFull { .. } | KvError::DriveDown { .. } => EngineError::CacheFull,
         KvError::KeyTooLong { .. } | KvError::ValueTooLarge { .. } => EngineError::InvalidRequest(err.to_string()),
         KvError::Io(err) => EngineError::Io(err),
         other => EngineError::Internal(other.to_string()),
@@ -165,7 +167,7 @@ fn write_result(result: Result<PutOutcome, KvError>) -> WriteResult {
     match result {
         Ok(PutOutcome::Written) => WriteResult::Written,
         Ok(PutOutcome::Exists) => WriteResult::Exists,
-        Err(KvError::CacheFull { .. }) => WriteResult::CacheFull,
+        Err(KvError::CacheFull { .. } | KvError::DriveDown { .. }) => WriteResult::CacheFull,
         Err(err) => WriteResult::Error(err.to_string()),
     }
 }
@@ -868,6 +870,8 @@ impl KvCacheEngine {
         let interval = Duration::from_secs(config.maintenance_interval_secs);
         let bucket_name = bucket.bucket.clone();
         tokio::spawn(async move {
+            // Down drives as of the last pass, to log changes only.
+            let mut down: Vec<u16> = store.down_drives();
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -876,12 +880,46 @@ impl KvCacheEngine {
                     _ = ticker.tick() => {}
                 }
                 let store = Arc::clone(&store);
+                let pass_store = Arc::clone(&store);
                 let pass = tokio::task::spawn_blocking(move || {
-                    let report = store.evict(&StatvfsFs, &policy, now_ms())?;
-                    store.replenish_spares(spares)?;
-                    Ok::<_, KvError>(report)
+                    let now = now_ms();
+                    let recovered = pass_store.reprobe_down_drives(now);
+                    let report = pass_store.evict(&StatvfsFs, &policy, now)?;
+                    pass_store.replenish_spares(spares, now)?;
+                    Ok::<_, KvError>((report, recovered))
                 })
                 .await;
+                let now_down = store.down_drives();
+                if now_down != down {
+                    let failed: Vec<u16> = now_down.iter().copied().filter(|drive| !down.contains(drive)).collect();
+                    let recovered: Vec<u16> = down.iter().copied().filter(|drive| !now_down.contains(drive)).collect();
+                    if !failed.is_empty() {
+                        warn!(
+                            event = EVENT_KV_CACHE_DRIVE,
+                            component = LOG_COMPONENT_APP,
+                            subsystem = LOG_SUBSYSTEM_KV_CACHE,
+                            state = "down",
+                            bucket = %bucket_name,
+                            drives = ?failed,
+                            down_drives = now_down.len(),
+                            "KV cache drive down; its writes go to the node's other drives"
+                        );
+                    }
+                    if !recovered.is_empty() {
+                        info!(
+                            event = EVENT_KV_CACHE_DRIVE,
+                            component = LOG_COMPONENT_APP,
+                            subsystem = LOG_SUBSYSTEM_KV_CACHE,
+                            state = "recovered",
+                            bucket = %bucket_name,
+                            drives = ?recovered,
+                            down_drives = now_down.len(),
+                            "KV cache drive back in service"
+                        );
+                    }
+                    down = now_down;
+                }
+                let pass = pass.map(|result| result.map(|(report, _)| report));
                 match pass {
                     Ok(Ok(report)) if report.keys_removed + report.deleted_freed > 0 || !report.full_drives.is_empty() => {
                         debug!(
@@ -948,10 +986,21 @@ impl BucketEngine for KvCacheEngine {
         }
         let dirs = self.environment.engine_dirs(&bucket.binding.engine, bucket.incarnation);
         let options = config.store_options();
-        let (store, _) = tokio::task::spawn_blocking(move || KvStore::open(options, dirs, now_ms()))
+        let (store, report) = tokio::task::spawn_blocking(move || KvStore::open(options, dirs, now_ms()))
             .await
             .map_err(join_error)?
             .map_err(store_error)?;
+        if !report.down_drives.is_empty() {
+            warn!(
+                event = EVENT_KV_CACHE_DRIVE,
+                component = LOG_COMPONENT_APP,
+                subsystem = LOG_SUBSYSTEM_KV_CACHE,
+                state = "down",
+                bucket = %bucket.bucket,
+                drives = ?report.down_drives,
+                "KV cache drive failed at attach; its writes go to the node's other drives"
+            );
+        }
         let store = Arc::new(store);
         let maintenance = self.spawn_maintenance(bucket, Arc::clone(&store), &config);
         self.buckets.write().insert(
@@ -1009,6 +1058,7 @@ impl BucketEngine for KvCacheEngine {
                     "segments": segments.len(),
                     "live_bytes": segments.iter().map(|segment| segment.live_bytes).sum::<u64>(),
                     "full": store.is_full(drive),
+                    "down": store.is_down(drive),
                 })
             })
             .collect();
@@ -1568,6 +1618,74 @@ mod tests {
             .await
             .expect("local put");
         assert!(engine.holds_data(&bucket).await.expect("holds data"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_drive_moves_its_keys_to_the_other_local_drives() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let engine = KvCacheEngine::new(environment(root.path(), &["a:9000"]));
+        let bucket = bucket(small_segments());
+        // A file where drive 1's bucket directory should be: drive 1 fails.
+        let dirs = engine.environment.engine_dirs(&bucket.binding.engine, bucket.incarnation);
+        std::fs::create_dir_all(dirs[1].parent().expect("parent")).expect("mkdir");
+        std::fs::write(&dirs[1], b"not a directory").expect("block drive 1");
+        engine
+            .attach(&bucket)
+            .await
+            .expect("one failed drive does not fail the attach");
+        let status = engine.status(&bucket).await.expect("status");
+        assert_eq!(
+            (status["drives"][0]["down"].as_bool(), status["drives"][1]["down"].as_bool()),
+            (Some(false), Some(true))
+        );
+
+        let on = |drive: u16, skip: usize| {
+            (0..10_000)
+                .map(|i| format!("hicache/{i:08x}"))
+                .filter(|key| matches!(engine.owner(key), Ok(Owner::Local(owner)) if owner == drive))
+                .nth(skip)
+                .expect("keys route to every drive")
+        };
+        let (up, down) = (on(0, 0), on(1, 0));
+        engine
+            .put_object(&bucket, &up, Bytes::from_static(b"up"), ObjectWriteMeta::default())
+            .await
+            .expect("a working drive takes writes");
+        engine
+            .put_object(&bucket, &down, Bytes::from_static(b"down"), ObjectWriteMeta::default())
+            .await
+            .expect("a key of the failed drive is written on the other one");
+        assert_eq!(
+            engine.get_object(&bucket, &down, None, None).await.expect("get").body,
+            Bytes::from_static(b"down")
+        );
+        let state = engine.bucket(&bucket).expect("attached");
+        assert_eq!(state.store.head(&down).map(|info| info.drive), Some(0));
+        assert_eq!(
+            engine.get_object(&bucket, &up, None, None).await.expect("get").body,
+            Bytes::from_static(b"up")
+        );
+
+        let items: Vec<WriteItem> = [on(1, 1), on(0, 1)]
+            .into_iter()
+            .map(|key| WriteItem {
+                key,
+                size: 4,
+                offset: None,
+            })
+            .collect();
+        let write = engine
+            .custom_operation(
+                &bucket,
+                custom(
+                    BATCH_WRITE,
+                    wire::encode(&WriteHeader { items, view: None }, b"abcdefgh").expect("encode"),
+                ),
+            )
+            .await
+            .expect("batch write");
+        let reply: WriteReply = serde_json::from_slice(&write.body).expect("json");
+        assert_eq!(reply.results, vec![WriteResult::Written, WriteResult::Written]);
     }
 
     fn custom(name: &str, body: Bytes) -> CustomRequest {

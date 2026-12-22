@@ -141,7 +141,7 @@ fn main() {
     let (store, _) = KvStore::open(options, args.dirs.clone(), now_ms()).expect("open");
     let store = Arc::new(store);
     let drives = store.drive_count() as u64;
-    store.replenish_spares(2).expect("spares");
+    store.replenish_spares(2, now_ms()).expect("spares");
 
     // Write: each thread owns keys i ≡ thread (mod threads) and one drive.
     let value: Vec<u8> = (0..args.value_bytes).map(|i| (i % 251) as u8).collect();

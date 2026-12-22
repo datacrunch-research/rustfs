@@ -100,7 +100,7 @@ Deletion is bulk and local by construction, so it cannot fall behind writes the 
 | Event | Effect |
 |---|---|
 | Owner node down | Its keys miss and writes for them are skipped. The rest of the cache is unaffected. |
-| Drive lost or unreadable | Entries on it miss; the index drops them at the next rebuild. |
+| Drive lost or unreadable | The first I/O error that means the device or its filesystem failed (`EIO`, `ENXIO`, `ENODEV`, `EROFS`, `EUCLEAN`), or any I/O error while the drive is read at attach, marks the drive down: its entries leave the index and miss, and writes for its keys go to the node's other drives (a per-key rendezvous order, so they spread), where reads find them through the index; placement, clients and forwarding do not change. Every 30 s a maintenance pass probes the drive with a synced write; once that succeeds it returns empty and takes its keys' new writes again, while entries written elsewhere stay where they are. A marker left on the other drives makes a drive that was down start empty after a restart too, since deletes and writes made meanwhile never reached it. A failure the store has not seen yet (the drive is idle) is found by the next read or write. |
 | Drive above the emergency watermark | New entries on it are refused as cache full; reads continue. |
 | Crash during a write | Unsynced and torn entries in open segments are discarded at index rebuild. |
 | Checksum mismatch on read | The entry is reported as a miss and removed from the index. |

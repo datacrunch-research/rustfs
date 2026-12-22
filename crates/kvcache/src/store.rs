@@ -82,6 +82,61 @@ const HOT_SEGMENT_MS: u64 = 5_000;
 /// of 27 MiB entries were using left read latency unchanged.
 const MAX_PUNCHES_PER_HOT_SEGMENT: usize = 8;
 
+/// Written and removed by a drive probe.
+const PROBE_FILE: &str = ".probe";
+
+/// Prefix of the marker a down drive leaves on the node's other drives
+/// (`.drive-down-<drive>`): if the drive comes back after a restart, its
+/// entries are discarded at open, since deletes and writes made while it
+/// was down never reached it.
+const DOWN_MARKER_PREFIX: &str = ".drive-down-";
+
+fn down_marker(drive: u16) -> String {
+    format!("{DOWN_MARKER_PREFIX}{drive}")
+}
+
+/// Removes the segment files in `dir`; returns the highest id removed. A
+/// missing directory (a new drive) holds none.
+fn remove_segment_files(dir: &Path) -> std::io::Result<Option<SegmentId>> {
+    let mut highest = None;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if let Some(id) = parse_segment_id(&entry.file_name().to_string_lossy()) {
+            std::fs::remove_file(entry.path())?;
+            highest = highest.max(Some(id));
+        }
+    }
+    Ok(highest)
+}
+
+/// How long a down drive waits before the next probe (see
+/// [`KvStore::reprobe_down_drives`]).
+pub const DRIVE_REPROBE_MS: u64 = 30_000;
+
+/// Whether an I/O error means the drive itself failed (the device is gone or
+/// erroring, or its filesystem shut down or went read-only), rather than
+/// something about one file or request.
+pub fn is_drive_failure(err: &std::io::Error) -> bool {
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    // ext4 and XFS report on-disk corruption as EUCLEAN.
+    #[cfg(target_os = "linux")]
+    if code == libc::EUCLEAN {
+        return true;
+    }
+    matches!(code, libc::EIO | libc::ENXIO | libc::ENODEV | libc::EROFS)
+}
+
+fn kv_is_drive_failure(err: &KvError) -> bool {
+    matches!(err, KvError::Io(err) if is_drive_failure(err))
+}
+
 /// A range to free: `(offset, len, deletes)`, where `deletes` counts the
 /// deleted (rather than evicted) entries in it.
 type FreeRange = (u64, u64, u32);
@@ -247,6 +302,11 @@ struct DriveState {
     next_id: Mutex<SegmentId>,
     /// Above the emergency watermark: new entries are refused.
     full: AtomicBool,
+    /// Failed: nothing of it is in the index, it holds no open segment or
+    /// spares, and writes to it are refused until a probe recovers it.
+    down: AtomicBool,
+    /// When it was last marked down or probed.
+    down_since_ms: AtomicU64,
     /// Ranges of entries already gone from the index whose blocks are still
     /// to be freed: deleted entries (freed by the next eviction pass, so a
     /// delete never waits for a punch; those in the open segment wait for
@@ -272,6 +332,11 @@ pub struct RecoveryReport {
     pub tombstones: usize,
     /// Footer entries skipped because eviction punched them out.
     pub punched: usize,
+    /// Drives that failed while they were read; they start down.
+    pub down_drives: Vec<u16>,
+    /// Drives found working again after they were marked down; their
+    /// entries were discarded.
+    pub wiped_drives: Vec<u16>,
 }
 
 /// What one eviction pass did.
@@ -293,6 +358,8 @@ pub struct EvictionReport {
     pub keys_removed: usize,
     /// Drives left above the emergency watermark, refusing new entries.
     pub full_drives: Vec<u16>,
+    /// Drives that failed during this pass and are now down.
+    pub down_drives: Vec<u16>,
 }
 
 pub struct KvStore {
@@ -327,7 +394,9 @@ impl KvStore {
     /// Opens the store over `drive_dirs` (index = drive number), creating the
     /// directories, and rebuilds the index from their segment files.
     /// Unsealed segments are cut at their first torn entry and sealed; older
-    /// segments win when two hold the same key.
+    /// segments win when two hold the same key. A drive that fails while it
+    /// is read starts down ([`RecoveryReport::down_drives`]) instead of
+    /// failing the open.
     pub fn open(options: StoreOptions, drive_dirs: Vec<PathBuf>, now_ms: u64) -> KvResult<(Self, RecoveryReport)> {
         if drive_dirs.len() > usize::from(u16::MAX) {
             return Err(KvError::Corrupt("too many drives".into()));
@@ -343,16 +412,192 @@ impl KvStore {
                     segments: RwLock::new(BTreeMap::new()),
                     next_id: Mutex::new(1),
                     full: AtomicBool::new(false),
+                    down: AtomicBool::new(false),
+                    down_since_ms: AtomicU64::new(0),
                     pending_frees: Mutex::new(Vec::new()),
                 })
                 .collect(),
             index: (0..INDEX_SHARDS).map(|_| RwLock::new(HashMap::new())).collect(),
         };
+        let marked = store.marked_down();
         let mut report = RecoveryReport::default();
         for drive in 0..store.drives.len() {
-            store.recover_drive(drive as u16, now_ms, &mut report)?;
+            let drive = drive as u16;
+            let wipe = marked.contains(&drive);
+            let recovered = if wipe {
+                remove_segment_files(&store.drives[usize::from(drive)].dir)
+                    .map_err(KvError::from)
+                    .and_then(|_| store.recover_drive(drive, now_ms, &mut report))
+            } else {
+                store.recover_drive(drive, now_ms, &mut report)
+            };
+            match recovered {
+                Ok(()) if wipe => {
+                    store.clear_down_markers(drive);
+                    report.wiped_drives.push(drive);
+                }
+                Ok(()) => {}
+                // Any I/O error: one drive that cannot be read must not keep
+                // the others out of service.
+                Err(KvError::Io(_)) => {
+                    store.mark_down(drive, now_ms);
+                    report.down_drives.push(drive);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        // Drives recovered after a down one may not have had a directory
+        // for its marker yet.
+        for drive in &report.down_drives {
+            store.write_down_markers(*drive);
         }
         Ok((store, report))
+    }
+
+    /// Drives named by a down marker on any drive.
+    fn marked_down(&self) -> HashSet<u16> {
+        let mut marked = HashSet::new();
+        for state in &self.drives {
+            let Ok(entries) = std::fs::read_dir(&state.dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(|entry| entry.ok()) {
+                if let Some(drive) = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .strip_prefix(DOWN_MARKER_PREFIX)
+                    .and_then(|drive| drive.parse::<u16>().ok())
+                {
+                    marked.insert(drive);
+                }
+            }
+        }
+        marked
+    }
+
+    /// Leaves a synced down marker for `drive` on every other drive that is
+    /// up. Best effort: a drive that cannot take it is skipped.
+    fn write_down_markers(&self, drive: u16) {
+        for (other, state) in self.drives.iter().enumerate() {
+            if other == usize::from(drive) || state.down.load(Ordering::Acquire) {
+                continue;
+            }
+            let _ = std::fs::File::create(state.dir.join(down_marker(drive))).and_then(|file| file.sync_all());
+        }
+    }
+
+    /// Removes `drive`'s down markers from every drive. Best effort.
+    fn clear_down_markers(&self, drive: u16) {
+        for state in &self.drives {
+            let _ = std::fs::remove_file(state.dir.join(down_marker(drive)));
+        }
+    }
+
+    /// Takes `drive` out of service after it failed: its keys leave the
+    /// index (they read as misses), its open segment and spares are
+    /// dropped without writing to them, and writes to it are refused with
+    /// [`KvError::DriveDown`]. Returns whether it was up before.
+    pub fn mark_down(&self, drive: u16, now_ms: u64) -> bool {
+        let Some(state) = self.drives.get(usize::from(drive)) else {
+            return false;
+        };
+        state.down_since_ms.store(now_ms, Ordering::Release);
+        if state.down.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.clear_drive(drive);
+        self.write_down_markers(drive);
+        true
+    }
+
+    /// Forgets everything held for `drive`. Callers must not hold its
+    /// writer lock.
+    fn clear_drive(&self, drive: u16) {
+        let state = &self.drives[usize::from(drive)];
+        drop(state.writer.lock().take());
+        state.spares.lock().clear();
+        state.segments.write().clear();
+        state.pending_frees.lock().clear();
+        for shard in &self.index {
+            shard.write().retain(|_, location| location.drive != drive);
+        }
+    }
+
+    /// Marks the drive of a failed read or write down if `err` is a drive
+    /// failure ([`is_drive_failure`]). Returns whether it is.
+    pub fn drive_failed(&self, drive: u16, err: &std::io::Error, now_ms: u64) -> bool {
+        if !is_drive_failure(err) {
+            return false;
+        }
+        self.mark_down(drive, now_ms);
+        true
+    }
+
+    /// `err` from an operation on `drive`, with a drive failure turned into
+    /// [`KvError::DriveDown`] after marking the drive down.
+    fn on_drive_error(&self, drive: u16, err: KvError, now_ms: u64) -> KvError {
+        if kv_is_drive_failure(&err) {
+            self.mark_down(drive, now_ms);
+            KvError::DriveDown { drive }
+        } else {
+            err
+        }
+    }
+
+    /// Whether `drive` is down.
+    pub fn is_down(&self, drive: u16) -> bool {
+        self.drives
+            .get(usize::from(drive))
+            .is_some_and(|state| state.down.load(Ordering::Acquire))
+    }
+
+    /// Every drive that is down.
+    pub fn down_drives(&self) -> Vec<u16> {
+        (0..self.drives.len() as u16).filter(|drive| self.is_down(*drive)).collect()
+    }
+
+    /// Probes each down drive whose last probe is at least
+    /// [`DRIVE_REPROBE_MS`] old: a block is written, synced and removed. A
+    /// drive that passes is back in service, empty: its segment files are
+    /// removed, since deletes and overwrites made while it was down never
+    /// reached it. Returns the drives that came back.
+    pub fn reprobe_down_drives(&self, now_ms: u64) -> Vec<u16> {
+        let mut recovered = Vec::new();
+        for (drive, state) in self.drives.iter().enumerate() {
+            if !state.down.load(Ordering::Acquire)
+                || state.down_since_ms.load(Ordering::Acquire).saturating_add(DRIVE_REPROBE_MS) > now_ms
+            {
+                continue;
+            }
+            state.down_since_ms.store(now_ms, Ordering::Release);
+            if Self::reset_drive_dir(state).is_ok() {
+                state.full.store(false, Ordering::Release);
+                state.down.store(false, Ordering::Release);
+                self.clear_down_markers(drive as u16);
+                recovered.push(drive as u16);
+            }
+        }
+        recovered
+    }
+
+    /// Checks that a down drive's directory takes a synced write, then
+    /// removes its segment files.
+    fn reset_drive_dir(state: &DriveState) -> std::io::Result<()> {
+        use std::io::Write as _;
+        std::fs::create_dir_all(&state.dir)?;
+        let probe = state.dir.join(PROBE_FILE);
+        {
+            let mut file = std::fs::File::create(&probe)?;
+            file.write_all(&[0u8; crate::BLOCK_SIZE])?;
+            file.sync_all()?;
+        }
+        std::fs::remove_file(&probe)?;
+        if let Some(highest) = remove_segment_files(&state.dir)? {
+            // Ids keep growing, so no new segment reuses a removed one's name.
+            let mut next_id = state.next_id.lock();
+            *next_id = (*next_id).max(highest + 1);
+        }
+        Ok(())
     }
 
     fn recover_drive(&self, drive: u16, now_ms: u64, report: &mut RecoveryReport) -> KvResult<()> {
@@ -411,7 +656,7 @@ impl KvStore {
                         {
                             owner.live_bytes = owner.live_bytes.saturating_sub(footprint);
                         }
-                        report.entries -= 1;
+                        report.entries = report.entries.saturating_sub(1);
                     }
                     report.tombstones += 1;
                     continue;
@@ -453,14 +698,21 @@ impl KvStore {
 
     /// Tops every drive that is not full up to `per_drive` preallocated
     /// spare segments. Returns the number created.
-    pub fn replenish_spares(&self, per_drive: usize) -> KvResult<usize> {
+    pub fn replenish_spares(&self, per_drive: usize, now_ms: u64) -> KvResult<usize> {
         let mut created = 0;
-        for state in &self.drives {
-            if state.full.load(Ordering::Acquire) {
+        for (drive, state) in self.drives.iter().enumerate() {
+            if state.full.load(Ordering::Acquire) || state.down.load(Ordering::Acquire) {
                 continue;
             }
             while state.spares.lock().len() < per_drive {
-                let spare = self.create_segment(state)?;
+                let spare = match self.create_segment(state) {
+                    Ok(spare) => spare,
+                    Err(err) if kv_is_drive_failure(&err) => {
+                        self.mark_down(drive as u16, now_ms);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
                 state.spares.lock().push(spare);
                 created += 1;
             }
@@ -496,122 +748,148 @@ impl KvStore {
         let mut recency: Option<HashMap<(u16, SegmentId), u64>> = None;
         for (drive, state) in self.drives.iter().enumerate() {
             let drive = drive as u16;
-            if let Some(max_age_ms) = policy.max_age_ms {
-                // Seal an idle open segment so its entries can age out too.
-                let recency = recency.get_or_insert_with(|| self.segment_recency());
-                let mut writer_slot = state.writer.lock();
-                let idle = writer_slot.as_ref().is_some_and(|writer| {
-                    recency
-                        .get(&(drive, writer.id()))
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_add(max_age_ms)
-                        <= now_ms
-                });
-                if idle && let Some(mut writer) = writer_slot.take() {
-                    writer.seal(now_ms)?;
-                    if let Some(info) = state.segments.write().get_mut(&writer.id()) {
-                        info.sealed = true;
-                    }
-                }
+            if state.down.load(Ordering::Acquire) {
+                continue;
             }
-
-            let usage = fs.usage(&state.dir)?;
-            let total = usage.total_bytes.max(1) as f64;
-            let mut used = usage.total_bytes.saturating_sub(usage.available_bytes) as f64;
-            let over = used / total >= policy.watermarks.high;
-            // Above the emergency watermark, space comes first: no pacing.
-            let urgent = used / total >= policy.watermarks.emergency;
-            // Ranges to free per segment: evicted entries, and pending ones.
-            let mut evicted: BTreeMap<SegmentId, Vec<FreeRange>> = BTreeMap::new();
-            if over || policy.max_age_ms.is_some() {
-                let idle_until = policy.max_age_ms.map(|max_age_ms| now_ms.saturating_sub(max_age_ms));
-                let mut count = 0usize;
-                for (last_access_ms, key, location) in self.lru_entries(drive) {
-                    let idle = idle_until.is_some_and(|until| last_access_ms <= until);
-                    let pressed = over && used / total >= policy.watermarks.low;
-                    if (!idle && !pressed) || count >= MAX_EVICTIONS_PER_DRIVE_PASS {
-                        // Sorted by last access: nothing later is idle either.
-                        break;
-                    }
-                    if self.forget(&key, &location) {
-                        let footprint = entry_footprint(location.value_len);
-                        evicted
-                            .entry(location.segment.id())
-                            .or_default()
-                            .push((location.offset, footprint, 0));
-                        used -= footprint as f64;
-                        count += 1;
-                        report.keys_removed += 1;
-                        if idle {
-                            report.aged_entries += 1;
-                        } else {
-                            report.capacity_entries += 1;
-                        }
-                    }
+            match self.evict_drive(drive, fs, policy, now_ms, &mut recency, &mut report) {
+                Ok(()) => {}
+                // A failed drive does not stop the pass for the others.
+                Err(err) if kv_is_drive_failure(&err) => {
+                    self.mark_down(drive, now_ms);
+                    report.down_drives.push(drive);
                 }
-            }
-            {
-                let mut pending = state.pending_frees.lock();
-                let segments = state.segments.read();
-                pending.retain(|(id, range)| match segments.get(id) {
-                    // The open segment is never punched: wait for its seal.
-                    Some(info) if !info.sealed => true,
-                    Some(_) => {
-                        evicted.entry(*id).or_default().push(*range);
-                        false
-                    }
-                    // Already dropped with its segment.
-                    None => false,
-                });
-            }
-            let mut deferred: Vec<(SegmentId, FreeRange)> = Vec::new();
-            for (id, ranges) in evicted {
-                let segment = {
-                    let segments = state.segments.read();
-                    segments.get(&id).map(|info| (info.live_bytes == 0, Arc::clone(&info.file)))
-                };
-                let Some((empty, file)) = segment else {
-                    continue;
-                };
-                let deletes: u32 = ranges.iter().map(|(_, _, deletes)| deletes).sum();
-                if empty {
-                    self.drop_segment(drive, id)?;
-                    report.dropped_segments += 1;
-                    report.deleted_freed += deletes as usize;
-                    continue;
-                }
-                let hot = !urgent && {
-                    let recency = recency.get_or_insert_with(|| self.segment_recency());
-                    recency
-                        .get(&(drive, id))
-                        .is_some_and(|last_used| last_used.saturating_add(HOT_SEGMENT_MS) > now_ms)
-                };
-                for (index, range) in merge_ranges(ranges).into_iter().enumerate() {
-                    if hot && index >= MAX_PUNCHES_PER_HOT_SEGMENT {
-                        deferred.push((id, range));
-                        report.deferred_punches += 1;
-                        continue;
-                    }
-                    let (offset, len, deletes) = range;
-                    if file.punch(offset, len)? {
-                        report.punched_bytes += len;
-                    }
-                    report.deleted_freed += deletes as usize;
-                }
-            }
-            state.pending_frees.lock().extend(deferred);
-            let full = used / total >= policy.watermarks.emergency;
-            state.full.store(full, Ordering::Release);
-            if full {
-                // Spares hold space a full drive needs; release them.
-                for spare in state.spares.lock().drain(..) {
-                    let _ = std::fs::remove_file(spare.path());
-                }
-                report.full_drives.push(drive);
+                Err(err) => return Err(err),
             }
         }
         Ok(report)
+    }
+
+    /// [`Self::evict`] for one drive.
+    fn evict_drive(
+        &self,
+        drive: u16,
+        fs: &dyn FsStats,
+        policy: &CapacityPolicy,
+        now_ms: u64,
+        recency: &mut Option<HashMap<(u16, SegmentId), u64>>,
+        report: &mut EvictionReport,
+    ) -> KvResult<()> {
+        let state = &self.drives[usize::from(drive)];
+        if let Some(max_age_ms) = policy.max_age_ms {
+            // Seal an idle open segment so its entries can age out too.
+            let recency = recency.get_or_insert_with(|| self.segment_recency());
+            let mut writer_slot = state.writer.lock();
+            let idle = writer_slot.as_ref().is_some_and(|writer| {
+                recency
+                    .get(&(drive, writer.id()))
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(max_age_ms)
+                    <= now_ms
+            });
+            if idle && let Some(mut writer) = writer_slot.take() {
+                writer.seal(now_ms)?;
+                if let Some(info) = state.segments.write().get_mut(&writer.id()) {
+                    info.sealed = true;
+                }
+            }
+        }
+
+        let usage = fs.usage(&state.dir)?;
+        let total = usage.total_bytes.max(1) as f64;
+        let mut used = usage.total_bytes.saturating_sub(usage.available_bytes) as f64;
+        let over = used / total >= policy.watermarks.high;
+        // Above the emergency watermark, space comes first: no pacing.
+        let urgent = used / total >= policy.watermarks.emergency;
+        // Ranges to free per segment: evicted entries, and pending ones.
+        let mut evicted: BTreeMap<SegmentId, Vec<FreeRange>> = BTreeMap::new();
+        if over || policy.max_age_ms.is_some() {
+            let idle_until = policy.max_age_ms.map(|max_age_ms| now_ms.saturating_sub(max_age_ms));
+            let mut count = 0usize;
+            for (last_access_ms, key, location) in self.lru_entries(drive) {
+                let idle = idle_until.is_some_and(|until| last_access_ms <= until);
+                let pressed = over && used / total >= policy.watermarks.low;
+                if (!idle && !pressed) || count >= MAX_EVICTIONS_PER_DRIVE_PASS {
+                    // Sorted by last access: nothing later is idle either.
+                    break;
+                }
+                if self.forget(&key, &location) {
+                    let footprint = entry_footprint(location.value_len);
+                    evicted
+                        .entry(location.segment.id())
+                        .or_default()
+                        .push((location.offset, footprint, 0));
+                    used -= footprint as f64;
+                    count += 1;
+                    report.keys_removed += 1;
+                    if idle {
+                        report.aged_entries += 1;
+                    } else {
+                        report.capacity_entries += 1;
+                    }
+                }
+            }
+        }
+        {
+            let mut pending = state.pending_frees.lock();
+            let segments = state.segments.read();
+            pending.retain(|(id, range)| match segments.get(id) {
+                // The open segment is never punched: wait for its seal.
+                Some(info) if !info.sealed => true,
+                Some(_) => {
+                    evicted.entry(*id).or_default().push(*range);
+                    false
+                }
+                // Already dropped with its segment.
+                None => false,
+            });
+        }
+        let mut deferred: Vec<(SegmentId, FreeRange)> = Vec::new();
+        for (id, ranges) in evicted {
+            let segment = {
+                let segments = state.segments.read();
+                segments.get(&id).map(|info| (info.live_bytes == 0, Arc::clone(&info.file)))
+            };
+            let Some((empty, file)) = segment else {
+                continue;
+            };
+            let deletes: u32 = ranges.iter().map(|(_, _, deletes)| deletes).sum();
+            if empty {
+                self.drop_segment(drive, id)?;
+                report.dropped_segments += 1;
+                report.deleted_freed += deletes as usize;
+                continue;
+            }
+            let hot = !urgent && {
+                let recency = recency.get_or_insert_with(|| self.segment_recency());
+                recency
+                    .get(&(drive, id))
+                    .is_some_and(|last_used| last_used.saturating_add(HOT_SEGMENT_MS) > now_ms)
+            };
+            for (index, range) in merge_ranges(ranges).into_iter().enumerate() {
+                if hot && index >= MAX_PUNCHES_PER_HOT_SEGMENT {
+                    deferred.push((id, range));
+                    report.deferred_punches += 1;
+                    continue;
+                }
+                let (offset, len, deletes) = range;
+                if file.punch(offset, len)? {
+                    report.punched_bytes += len;
+                }
+                report.deleted_freed += deletes as usize;
+            }
+        }
+        state.pending_frees.lock().extend(deferred);
+        let full = used / total >= policy.watermarks.emergency;
+        state.full.store(full, Ordering::Release);
+        if full {
+            // Spares hold space a full drive needs; release them.
+            for spare in state.spares.lock().drain(..) {
+                let _ = std::fs::remove_file(spare.path());
+            }
+            report.full_drives.push(drive);
+        }
+        Ok(())
     }
 
     /// The live entries of `drive`'s sealed segments, least recently used
@@ -685,17 +963,20 @@ impl KvStore {
     /// [`Self::put`] for a value given as an [`EntryValue`], so a caller
     /// holding the value in block-aligned pieces (for example RDMA staging
     /// memory) writes it without copying it into one buffer first.
+    ///
+    /// A key goes to `drive`, its owner. When the owner is down (or fails
+    /// during the write), it goes to the first of the other drives, in an
+    /// order fixed per key, that is up and not full; reads find it there
+    /// through the index whatever the drive. A full owner refuses the write
+    /// ([`KvError::CacheFull`]); [`KvError::DriveDown`] means no drive was
+    /// left to take it.
     pub fn put_value(&self, drive: u16, key: &str, value: EntryValue<'_>, now_ms: u64) -> KvResult<PutOutcome> {
         check_key(key)?;
-        let state = self
-            .drives
-            .get(usize::from(drive))
-            .ok_or_else(|| KvError::Corrupt(format!("no drive {drive}")))?;
+        if usize::from(drive) >= self.drives.len() {
+            return Err(KvError::Corrupt(format!("no drive {drive}")));
+        }
         if self.contains(key) {
             return Ok(PutOutcome::Exists);
-        }
-        if state.full.load(Ordering::Acquire) {
-            return Err(KvError::CacheFull { drive });
         }
         if !SegmentWriter::fits_empty(key, value.len(), self.options.segment_bytes) {
             return Err(KvError::ValueTooLarge {
@@ -703,14 +984,68 @@ impl KvStore {
                 segment_bytes: self.options.segment_bytes,
             });
         }
+        match self.put_on(drive, key, value, now_ms) {
+            Err(KvError::DriveDown { .. }) => {}
+            outcome => return outcome,
+        }
+        let mut full = None;
+        for fallback in self.fallback_drives(key, drive) {
+            match self.put_on(fallback, key, value, now_ms) {
+                Err(KvError::DriveDown { .. }) => {}
+                Err(KvError::CacheFull { drive }) => {
+                    full.get_or_insert(drive);
+                }
+                outcome => return outcome,
+            }
+        }
+        Err(full.map_or(KvError::DriveDown { drive }, |drive| KvError::CacheFull { drive }))
+    }
 
+    /// The drives other than `owner`, in the order `key` falls back to them:
+    /// a rendezvous ranking, so the keys of a down drive spread over the
+    /// others and each key always picks the same one.
+    fn fallback_drives(&self, key: &str, owner: u16) -> Vec<u16> {
+        let mut ranked: Vec<(u32, u16)> = (0..self.drives.len() as u16)
+            .filter(|drive| *drive != owner)
+            .map(|drive| {
+                let mut seed = Vec::with_capacity(key.len() + 2);
+                seed.extend_from_slice(key.as_bytes());
+                seed.extend_from_slice(&drive.to_le_bytes());
+                (crate::format::crc32c(&seed), drive)
+            })
+            .collect();
+        ranked.sort_unstable_by(|left, right| right.cmp(left));
+        ranked.into_iter().map(|(_, drive)| drive).collect()
+    }
+
+    /// Writes `key` on `drive`; a drive failure marks it down and returns
+    /// [`KvError::DriveDown`].
+    fn put_on(&self, drive: u16, key: &str, value: EntryValue<'_>, now_ms: u64) -> KvResult<PutOutcome> {
+        let state = &self.drives[usize::from(drive)];
+        if state.down.load(Ordering::Acquire) {
+            return Err(KvError::DriveDown { drive });
+        }
+        if state.full.load(Ordering::Acquire) {
+            return Err(KvError::CacheFull { drive });
+        }
         let mut writer_slot = state.writer.lock();
         // Re-check under the drive's writer lock: a concurrent put of the
         // same key on this drive may have finished meanwhile.
         if self.contains(key) {
             return Ok(PutOutcome::Exists);
         }
-        let appended = self.append_locked(state, &mut writer_slot, key, value, now_ms, false)?;
+        // Re-check under the lock too: a drive marked down meanwhile has no
+        // writer, and appending would open a new segment on it.
+        if state.down.load(Ordering::Acquire) {
+            return Err(KvError::DriveDown { drive });
+        }
+        let appended = match self.append_locked(state, &mut writer_slot, key, value, now_ms, false) {
+            Ok(appended) => appended,
+            Err(err) => {
+                drop(writer_slot);
+                return Err(self.on_drive_error(drive, err, now_ms));
+            }
+        };
         let location = Location::new(
             drive,
             Arc::clone(&appended.file),
@@ -811,6 +1146,11 @@ impl KvStore {
                 self.forget(key, &location);
                 Ok(None)
             }
+            // The drive failed: it goes down and the key reads as a miss.
+            Err(err) if kv_is_drive_failure(&err) => {
+                self.mark_down(location.drive, now_ms);
+                Ok(None)
+            }
             Err(err) => Err(err),
         }
     }
@@ -880,7 +1220,18 @@ impl KvStore {
         let state = &self.drives[usize::from(location.drive)];
         {
             let mut writer_slot = state.writer.lock();
-            self.append_locked(state, &mut writer_slot, key, EntryValue::Bytes(&[]), now_ms, true)?;
+            if state.down.load(Ordering::Acquire) {
+                // Marked down since the lookup: the key is already gone.
+                return Ok(true);
+            }
+            if let Err(err) = self.append_locked(state, &mut writer_slot, key, EntryValue::Bytes(&[]), now_ms, true) {
+                drop(writer_slot);
+                return match self.on_drive_error(location.drive, err, now_ms) {
+                    // Down: its keys, this one too, left the index.
+                    KvError::DriveDown { .. } => Ok(true),
+                    err => Err(err),
+                };
+            }
         }
         if self.forget(key, &location) {
             state
@@ -949,10 +1300,17 @@ impl KvStore {
     /// Seals every drive's open segment (shutdown, or ageing out the open
     /// segment so it can be evicted).
     pub fn seal_open_segments(&self, now_ms: u64) -> KvResult<()> {
-        for state in &self.drives {
+        for (drive, state) in self.drives.iter().enumerate() {
             let mut writer_slot = state.writer.lock();
             if let Some(mut writer) = writer_slot.take() {
-                writer.seal(now_ms)?;
+                if let Err(err) = writer.seal(now_ms) {
+                    drop(writer_slot);
+                    if kv_is_drive_failure(&err) {
+                        self.mark_down(drive as u16, now_ms);
+                        continue;
+                    }
+                    return Err(err);
+                }
                 if let Some(info) = state.segments.write().get_mut(&writer.id()) {
                     info.sealed = true;
                 }
@@ -1597,7 +1955,7 @@ mod tests {
         let dirs = drives(root.path(), 1);
         let (store, _) = open(&dirs);
         store.put(0, "only", &value(1, 1_000), 1).expect("put");
-        store.replenish_spares(2).expect("spares");
+        store.replenish_spares(2, 0).expect("spares");
         let fs = FakeFs::new();
         let policy = CapacityPolicy::default();
 
@@ -1609,7 +1967,7 @@ mod tests {
         assert!(matches!(store.put(0, "new", b"x", 11), Err(KvError::CacheFull { drive: 0 })));
         assert_eq!(store.put(0, "only", b"x", 11).expect("existing key"), PutOutcome::Exists);
         assert!(store.get("only", 0).expect("get").is_some(), "reads continue");
-        assert_eq!(store.replenish_spares(2).expect("spares"), 0, "a full drive gets no spares");
+        assert_eq!(store.replenish_spares(2, 0).expect("spares"), 0, "a full drive gets no spares");
 
         fs.set(&dirs[0], 0.50);
         assert!(store.evict(&fs, &policy, 12).expect("evict").full_drives.is_empty());
@@ -1647,11 +2005,11 @@ mod tests {
         let count_files = || std::fs::read_dir(&dirs[0]).expect("read_dir").count();
         {
             let (store, _) = open(&dirs);
-            assert_eq!(store.replenish_spares(3).expect("spares"), 3);
+            assert_eq!(store.replenish_spares(3, 0).expect("spares"), 3);
             assert_eq!(count_files(), 3);
             store.put(0, "k", b"value", 1).expect("put");
             assert_eq!(count_files(), 3, "the first segment came from the spares");
-            assert_eq!(store.replenish_spares(3).expect("spares"), 1);
+            assert_eq!(store.replenish_spares(3, 0).expect("spares"), 1);
         }
         let (store, report) = open(&dirs);
         assert_eq!(report.empty_removed, 3, "{report:?}");
@@ -1676,5 +2034,188 @@ mod tests {
         });
         assert_eq!(outcomes.iter().filter(|outcome| **outcome == PutOutcome::Written).count(), 1);
         assert_eq!(store.segments(0)[0].entries, 1);
+    }
+
+    fn segment_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| parse_segment_id(&entry.file_name().to_string_lossy()).is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_drive_that_cannot_be_read_at_open_starts_down_and_comes_back_empty() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 2);
+        // A file where drive 1's directory should be: every access fails.
+        std::fs::write(&dirs[1], b"not a directory").expect("block drive 1");
+        let (store, report) = open(&dirs);
+        assert_eq!(report.down_drives, vec![1]);
+        assert!(store.is_down(1) && !store.is_down(0));
+        assert_eq!(store.down_drives(), vec![1]);
+
+        assert_eq!(store.put(1, "a", b"x", 2_000).expect("put"), PutOutcome::Written);
+        assert_eq!(store.head("a").map(|info| info.drive), Some(0), "drive 1's key falls back to drive 0");
+        assert!(dirs[0].join(down_marker(1)).exists());
+        assert_eq!(store.put(0, "b", b"y", 2_000).expect("put"), PutOutcome::Written);
+        assert_eq!(store.get("b", 2_000).expect("get").expect("hit").as_slice(), b"y");
+        // The fake filesystem knows only drive 0: a pass that asked about
+        // drive 1 would panic.
+        let fs = FakeFs::new();
+        fs.set(&dirs[0], 0.10);
+        let report = store.evict(&fs, &CapacityPolicy::default(), 2_000).expect("evict");
+        assert!(report.down_drives.is_empty());
+        assert_eq!(store.replenish_spares(1, 2_000).expect("spares"), 1, "no spares on a down drive");
+
+        assert!(store.reprobe_down_drives(1_000 + DRIVE_REPROBE_MS - 1).is_empty(), "too early");
+        assert!(store.reprobe_down_drives(1_000 + DRIVE_REPROBE_MS).is_empty(), "still failing");
+        assert!(store.is_down(1));
+        std::fs::remove_file(&dirs[1]).expect("unblock drive 1");
+        assert!(
+            store.reprobe_down_drives(1_000 + 2 * DRIVE_REPROBE_MS - 1).is_empty(),
+            "probed too recently"
+        );
+        assert_eq!(store.reprobe_down_drives(1_000 + 2 * DRIVE_REPROBE_MS), vec![1]);
+        assert!(store.down_drives().is_empty());
+        assert!(!dirs[0].join(down_marker(1)).exists(), "a recovered drive's marker is removed");
+        assert_eq!(
+            store.get("a", 70_000).expect("get").expect("hit").as_slice(),
+            b"x",
+            "a fallback entry stays readable"
+        );
+        assert_eq!(store.put(1, "a", b"z", 70_000).expect("put"), PutOutcome::Exists);
+        assert_eq!(store.put(1, "c", b"w", 70_000).expect("put"), PutOutcome::Written);
+        assert_eq!(store.head("c").map(|info| info.drive), Some(1));
+        assert!(!dirs[1].join(PROBE_FILE).exists(), "the probe cleans up");
+    }
+
+    #[test]
+    fn a_drive_that_fails_while_serving_drops_its_keys_and_recovers_empty() {
+        use std::io::{Error, ErrorKind};
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 2);
+        let (store, _) = open(&dirs);
+        store.put(0, "a", &value(1, 5_000), 10).expect("put");
+        store.put(1, "b", &value(2, 5_000), 10).expect("put");
+        store.put(1, "c", &value(3, 5_000), 10).expect("put");
+        store.seal_open_segments(20).expect("seal");
+        store.replenish_spares(1, 20).expect("spares");
+
+        // Errors about one request leave the drive in service.
+        for err in [
+            Error::from(ErrorKind::NotFound),
+            Error::from_raw_os_error(libc::ENOSPC),
+            Error::from_raw_os_error(libc::EINVAL),
+        ] {
+            assert!(!store.drive_failed(1, &err, 30), "{err}");
+        }
+        assert!(!store.is_down(1));
+        for code in [libc::EIO, libc::ENXIO, libc::ENODEV, libc::EROFS] {
+            assert!(is_drive_failure(&Error::from_raw_os_error(code)), "{code}");
+        }
+
+        assert!(store.drive_failed(1, &Error::from_raw_os_error(libc::EIO), 30));
+        assert!(store.is_down(1));
+        assert!(store.get("b", 40).expect("get").is_none(), "a key of a down drive reads as a miss");
+        assert!(store.locate_value("c", 40).is_none() && store.head("c").is_none());
+        assert_eq!(store.len(), 1);
+        assert!(!store.delete("b", 40).expect("delete"));
+        assert_eq!(store.put(1, "d", b"x", 40).expect("put"), PutOutcome::Written);
+        assert_eq!(store.head("d").map(|info| info.drive), Some(0), "written on the other drive");
+        assert!(store.segments(1).is_empty());
+        assert_eq!(store.get("a", 40).expect("get").expect("hit").as_slice(), &value(1, 5_000)[..]);
+        store.seal_open_segments(40).expect("seal skips the down drive");
+        assert!(segment_files(&dirs[1]) > 0, "its files stay until it comes back");
+
+        assert_eq!(store.reprobe_down_drives(30 + DRIVE_REPROBE_MS), vec![1]);
+        assert_eq!(segment_files(&dirs[1]), 0, "a drive comes back empty");
+        assert!(store.get("b", 40_000).expect("get").is_none());
+        assert_eq!(store.put(1, "b", &value(9, 100), 40_000).expect("put"), PutOutcome::Written);
+        drop(store);
+        // The old value of "b" is gone for good: a reopen finds the new one.
+        let (store, report) = open(&dirs);
+        assert!(report.down_drives.is_empty());
+        assert_eq!(store.get("b", 50_000).expect("get").expect("hit").as_slice(), &value(9, 100)[..]);
+        assert!(!store.contains("c"));
+        assert_eq!(store.get("d", 50_000).expect("get").expect("hit").as_slice(), b"x");
+    }
+
+    #[test]
+    fn a_drive_that_was_down_starts_empty_after_a_restart() {
+        use std::io::Error;
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 2);
+        let (store, _) = open(&dirs);
+        store.put(0, "k", b"old", 10).expect("put");
+        store.put(0, "gone", b"g", 10).expect("put");
+        store.seal_open_segments(20).expect("seal");
+        assert!(store.drive_failed(0, &Error::from_raw_os_error(libc::EIO), 30));
+        assert!(dirs[1].join(down_marker(0)).exists());
+        // Drive 0 never sees this delete; the new value goes to drive 1.
+        assert!(!store.delete("k", 40).expect("delete"));
+        assert_eq!(store.put(0, "k", b"new", 50).expect("put"), PutOutcome::Written);
+        assert_eq!(store.head("k").map(|info| info.drive), Some(1));
+        drop(store);
+
+        // The disk comes back with its old segments, before any probe:
+        // without the marker, drive 0's "old" would be recovered first.
+        let (store, report) = open(&dirs);
+        assert_eq!(report.wiped_drives, vec![0]);
+        assert!(report.down_drives.is_empty());
+        assert_eq!(store.get("k", 60).expect("get").expect("hit").as_slice(), b"new");
+        assert!(!store.contains("gone"));
+        assert_eq!(segment_files(&dirs[0]), 0);
+        assert!(!dirs[1].join(down_marker(0)).exists());
+        drop(store);
+        let (store, report) = open(&dirs);
+        assert!(report.wiped_drives.is_empty(), "the marker is gone once the drive is wiped");
+
+        // A replaced drive: marked, and its directory is not there yet.
+        assert!(store.drive_failed(0, &Error::from_raw_os_error(libc::EIO), 70));
+        drop(store);
+        std::fs::remove_dir_all(&dirs[0]).expect("replace drive 0");
+        let (store, report) = open(&dirs);
+        assert_eq!((report.wiped_drives, report.down_drives), (vec![0], vec![]));
+        assert_eq!(store.put(0, "fresh", b"f", 80).expect("put"), PutOutcome::Written);
+        assert_eq!(store.head("fresh").map(|info| info.drive), Some(0));
+    }
+
+    #[test]
+    fn writes_of_a_down_drive_spread_over_the_others_and_stay_put() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 4);
+        let (store, _) = open(&dirs);
+        assert!(store.mark_down(0, 100));
+        let keys: Vec<String> = (0..60).map(|i| format!("key-{i}")).collect();
+        let mut per_drive = [0usize; 4];
+        for key in &keys {
+            assert_eq!(store.put(0, key, key.as_bytes(), 200).expect("put"), PutOutcome::Written);
+            let drive = store.head(key).expect("stored").drive;
+            assert_eq!(store.fallback_drives(key, 0)[0], drive, "the key's first fallback");
+            per_drive[usize::from(drive)] += 1;
+        }
+        assert_eq!(per_drive[0], 0);
+        assert!(per_drive[1..].iter().all(|count| *count > 0), "{per_drive:?}");
+
+        assert_eq!(store.reprobe_down_drives(100 + DRIVE_REPROBE_MS), vec![0]);
+        for key in &keys {
+            assert_eq!(store.get(key, 40_000).expect("get").expect("hit").as_slice(), key.as_bytes());
+        }
+        assert_eq!(store.put(0, "after", b"a", 40_000).expect("put"), PutOutcome::Written);
+        assert_eq!(store.head("after").map(|info| info.drive), Some(0), "the owner takes writes again");
+        drop(store);
+        let (store, report) = open(&dirs);
+        assert!(report.wiped_drives.is_empty());
+        assert!(keys.iter().all(|key| store.contains(key)), "fallback entries survive a restart");
+
+        // With every drive down, the write is refused.
+        for drive in 0..4 {
+            store.mark_down(drive, 50_000);
+        }
+        assert!(matches!(store.put(2, "none", b"n", 50_000), Err(KvError::DriveDown { drive: 2 })));
     }
 }

@@ -181,7 +181,14 @@ impl Client {
             let (ChunkReadTarget(mut chunk), read) = driver
                 .read_at_into(Arc::clone(file), value_offset + start as u64, piece, align, ChunkReadTarget(chunk))
                 .await
-                .map_err(|err| EngineError::Unavailable(format!("kv-cache read failed: {err}")))?;
+                .map_err(|err| {
+                    // A failed drive goes down and the key reads as a miss.
+                    if store.drive_failed(location.info.drive, &err, super::now_ms()) {
+                        EngineError::NotFound
+                    } else {
+                        EngineError::Unavailable(format!("kv-cache read failed: {err}"))
+                    }
+                })?;
             if read < piece {
                 return Err(EngineError::Unavailable("kv-cache segment ends before the value it indexes".to_owned()));
             }
