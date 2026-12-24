@@ -164,6 +164,12 @@ pub(crate) struct PrefixQueryReply {
 pub(crate) struct ValuesHeader {
     /// Size of each requested key's value, or `null` for a miss.
     pub sizes: Vec<Option<u64>>,
+    /// Over RDMA: an RDMA write of some missed key may still land in the
+    /// client's buffer (it timed out, or its owner did not answer), so the
+    /// client must not reuse that buffer until the transfer is known to have
+    /// ended. The hits are complete. Sent only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +302,7 @@ pub(crate) fn join_values(values: &[Option<Bytes>]) -> (ValuesHeader, Bytes) {
             .iter()
             .map(|value| value.as_ref().map(|value| value.len() as u64))
             .collect(),
+        pending: false,
     };
     (header, payload.freeze())
 }
@@ -364,8 +371,29 @@ mod tests {
         assert_eq!(header.sizes, [Some(3), None, Some(0), Some(1)]);
         assert_eq!(unjoin_values(&header, &payload).expect("unjoin"), values);
 
-        let short = ValuesHeader { sizes: vec![Some(10)] };
+        let short = ValuesHeader {
+            sizes: vec![Some(10)],
+            pending: false,
+        };
         assert!(unjoin_values(&short, &payload).is_err());
+    }
+
+    #[test]
+    fn values_header_sends_pending_only_when_set() {
+        let settled = ValuesHeader {
+            sizes: vec![Some(3), None],
+            pending: false,
+        };
+        // Replies without a pending transfer stay what older clients parse.
+        assert_eq!(serde_json::to_string(&settled).expect("encode"), r#"{"sizes":[3,null]}"#);
+        let pending = ValuesHeader {
+            pending: true,
+            ..settled.clone()
+        };
+        let encoded = serde_json::to_string(&pending).expect("encode");
+        assert_eq!(encoded, r#"{"sizes":[3,null],"pending":true}"#);
+        assert_eq!(serde_json::from_str::<ValuesHeader>(&encoded).expect("decode"), pending);
+        assert_eq!(serde_json::from_str::<ValuesHeader>(r#"{"sizes":[3,null]}"#).expect("decode"), settled);
     }
 
     #[test]

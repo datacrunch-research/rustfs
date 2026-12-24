@@ -259,7 +259,15 @@ impl KvCacheEngine {
             .ok_or_else(|| EngineError::Unavailable("kv-cache bucket is not attached on this node".to_owned()))
     }
 
-    async fn forward(&self, bucket: &BucketContext, node: String, operation: &str, body: Bytes) -> EngineResult<Bytes> {
+    /// Sends `operation` to its owner `node`. The outer error means the owner
+    /// did not answer; the inner result is its answer.
+    async fn call_owner(
+        &self,
+        bucket: &BucketContext,
+        node: String,
+        operation: &str,
+        body: Bytes,
+    ) -> EngineResult<EngineResult<Bytes>> {
         let call = PeerCall {
             bucket: bucket.bucket.clone(),
             incarnation: bucket.incarnation,
@@ -268,6 +276,21 @@ impl KvCacheEngine {
             body,
         };
         call_peer(&node, call, PEER_TIMEOUT).await
+    }
+
+    async fn forward(&self, bucket: &BucketContext, node: String, operation: &str, body: Bytes) -> EngineResult<Bytes> {
+        self.call_owner(bucket, node, operation, body).await?
+    }
+
+    /// Forwards an RDMA read. An owner that did not answer (it timed out or
+    /// the connection broke) may still be writing into the client's buffer,
+    /// so that failure is [`EngineError::TransferPending`].
+    #[cfg(all(feature = "nixl", target_os = "linux"))]
+    async fn forward_rdma_read(&self, bucket: &BucketContext, node: String, operation: &str, body: Bytes) -> EngineResult<Bytes> {
+        match self.call_owner(bucket, node, operation, body).await {
+            Ok(answer) => answer,
+            Err(err) => Err(EngineError::TransferPending(format!("the owner did not answer: {err}"))),
+        }
     }
 
     #[cfg(all(feature = "nixl", target_os = "linux"))]
@@ -601,17 +624,26 @@ impl KvCacheEngine {
     /// Pushes each key's value from this node's store into its slot of the
     /// client's buffer, a few keys at a time. A miss, a value larger than its
     /// slot or a failed transfer is `None`; the client then ignores the slot.
+    /// The flag is set when a failed transfer may still be writing its slot.
     #[cfg(all(feature = "nixl", target_os = "linux"))]
-    async fn push_owned(&self, bucket: &BucketContext, client: &rdma::Client, reads: Vec<(String, Slot)>) -> Vec<Option<u64>> {
-        futures::stream::iter(reads.into_iter().map(|(key, slot)| async move {
+    async fn push_owned(
+        &self,
+        bucket: &BucketContext,
+        client: &rdma::Client,
+        reads: Vec<(String, Slot)>,
+    ) -> (Vec<Option<u64>>, bool) {
+        let results: Vec<EngineResult<u64>> = futures::stream::iter(reads.into_iter().map(|(key, slot)| async move {
             self.push_local(bucket, client, &key, slot.offset, Some(slot.capacity))
                 .await
-                .ok()
                 .map(|(_, moved)| moved)
         }))
         .buffered(RDMA_BATCH_KEYS_IN_FLIGHT)
         .collect()
-        .await
+        .await;
+        let pending = results
+            .iter()
+            .any(|result| matches!(result, Err(EngineError::TransferPending(_))));
+        (results.into_iter().map(Result::ok).collect(), pending)
     }
 
     /// Pulls each item from its offset of the client's buffer and stores it
@@ -713,7 +745,9 @@ impl KvCacheEngine {
 
     /// RDMA `batch-read`: every owner pushes its keys' values into their
     /// slots of the client's buffer, in parallel. Returns each key's size,
-    /// `None` for a miss or an owner that could not serve it.
+    /// `None` for a miss or an owner that could not serve it, and whether a
+    /// write into the buffer may still be running: one timed out, or an
+    /// owner did not answer.
     #[cfg(all(feature = "nixl", target_os = "linux"))]
     async fn read_many_rdma(
         &self,
@@ -721,7 +755,7 @@ impl KvCacheEngine {
         keys: &[String],
         slots: &[Slot],
         transfer: &RdmaTransfer,
-    ) -> EngineResult<Vec<Option<u64>>> {
+    ) -> EngineResult<ValuesHeader> {
         let client = rdma::Client::new(transfer)?;
         batch::check_slots(keys.len(), slots, client.buffer_len())?;
         let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -744,23 +778,31 @@ impl KvCacheEngine {
                 buffer: transfer.buffer.clone(),
             };
             let reply = self
-                .forward(bucket, node.clone(), PEER_GET_BATCH_RDMA, wire::encode(&request, &[])?)
+                .forward_rdma_read(bucket, node.clone(), PEER_GET_BATCH_RDMA, wire::encode(&request, &[])?)
                 .await?;
-            Ok::<_, EngineError>((indices, wire::decode::<ValuesHeader>(reply)?.0.sizes))
+            Ok::<_, EngineError>((indices, wire::decode::<ValuesHeader>(reply)?.0))
         }));
-        let (local, remote) = tokio::join!(local, remote);
+        let ((local, mut pending), remote) = tokio::join!(local, remote);
         for ((index, _), size) in grouped.local.iter().zip(local) {
             sizes[*index] = size;
         }
-        // An unreachable or stale owner leaves its keys as misses.
-        for (indices, owner_sizes) in remote.into_iter().flatten() {
-            if owner_sizes.len() == indices.len() {
-                for (index, size) in indices.iter().zip(owner_sizes) {
-                    sizes[*index] = size;
+        // An unreachable or stale owner leaves its keys as misses; one that
+        // did not answer may still be writing their slots.
+        for owner in remote {
+            match owner {
+                Ok((indices, header)) => {
+                    pending |= header.pending;
+                    if header.sizes.len() == indices.len() {
+                        for (index, size) in indices.iter().zip(header.sizes) {
+                            sizes[*index] = size;
+                        }
+                    }
                 }
+                Err(EngineError::TransferPending(_)) => pending = true,
+                Err(_) => {}
             }
         }
-        Ok(sizes)
+        Ok(ValuesHeader { sizes, pending })
     }
 
     /// RDMA `batch-write`: every owner pulls its items from the client's
@@ -1093,7 +1135,7 @@ impl BucketEngine for KvCacheEngine {
                     let mut request = self.rdma_request(key, &transfer);
                     request.range = range.map(|range| (range.start, range.length));
                     let reply = self
-                        .forward(bucket, node, PEER_GET_RDMA, wire::encode(&request, &[])?)
+                        .forward_rdma_read(bucket, node, PEER_GET_RDMA, wire::encode(&request, &[])?)
                         .await?;
                     let (reply, _): (RdmaReply, Bytes) = wire::decode(reply)?;
                     (info_of(reply.entry), reply.moved)
@@ -1246,9 +1288,9 @@ impl BucketEngine for KvCacheEngine {
                 #[cfg(all(feature = "nixl", target_os = "linux"))]
                 if let Some(transfer) = &request.rdma {
                     // Values went to the client's buffer; the reply is the sizes.
-                    let sizes = self.read_many_rdma(bucket, &keys.keys, &keys.slots, transfer).await?;
-                    let moved: u64 = sizes.iter().flatten().sum();
-                    let mut response = json_response(&ValuesHeader { sizes })?;
+                    let header = self.read_many_rdma(bucket, &keys.keys, &keys.slots, transfer).await?;
+                    let moved: u64 = header.sizes.iter().flatten().sum();
+                    let mut response = json_response(&header)?;
                     response
                         .headers
                         .push((RDMA_BYTES_RESPONSE_HEADER.to_owned(), moved.to_string()));
@@ -1430,12 +1472,12 @@ impl BucketEngine for KvCacheEngine {
                     .filter(|(_, drive)| drive.is_some())
                     .map(|(index, _)| (index, (request.keys[index].clone(), request.slots[index])))
                     .unzip();
-                let pushed = self.push_owned(bucket, &client, reads).await;
+                let (pushed, pending) = self.push_owned(bucket, &client, reads).await;
                 let mut sizes = vec![None; request.keys.len()];
                 for (index, size) in positions.into_iter().zip(pushed) {
                     sizes[index] = size;
                 }
-                wire::encode(&ValuesHeader { sizes }, &[])
+                wire::encode(&ValuesHeader { sizes, pending }, &[])
             }
             #[cfg(all(feature = "nixl", target_os = "linux"))]
             PEER_PUT_BATCH_RDMA => {

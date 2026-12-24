@@ -141,7 +141,18 @@ pub(crate) fn plan_binding(requested: &RequestedBinding, state: &BucketState) ->
     }
 }
 
+/// S3 code of [`EngineError::TransferPending`]: unlike every other error, the
+/// client's RDMA buffer may still be written after this reply.
+pub(crate) const RDMA_TRANSFER_PENDING_CODE: &str = "RdmaTransferPending";
+
 pub(crate) fn engine_error(err: EngineError) -> S3Error {
+    if matches!(err, EngineError::TransferPending(_)) {
+        // Not 503: a client must not take this for back-pressure and retry
+        // into the same buffer.
+        let mut s3 = S3Error::with_message(S3ErrorCode::Custom(RDMA_TRANSFER_PENDING_CODE.into()), err.to_string());
+        s3.set_status_code(http::StatusCode::INTERNAL_SERVER_ERROR);
+        return s3;
+    }
     let code = match &err {
         EngineError::InvalidBinding(_) | EngineError::InvalidConfig(_) | EngineError::InvalidRequest(_) => {
             S3ErrorCode::InvalidArgument
@@ -413,5 +424,8 @@ mod tests {
             S3ErrorCode::ServiceUnavailable
         );
         assert_eq!(code(engine_error(EngineError::Internal(String::new()))), S3ErrorCode::InternalError);
+        let pending = engine_error(EngineError::TransferPending(String::new()));
+        assert_eq!(pending.code(), &S3ErrorCode::Custom(RDMA_TRANSFER_PENDING_CODE.into()));
+        assert_eq!(pending.status_code(), Some(http::StatusCode::INTERNAL_SERVER_ERROR));
     }
 }
