@@ -19,7 +19,8 @@ pub type EngineResult<T> = Result<T, EngineError>;
 
 /// Errors an engine or the binding contract reports. The dispatch layer maps
 /// them to S3 errors; `Unavailable` and `CacheFull` are retryable or skippable
-/// by clients, the rest are not.
+/// by clients, the rest are not. Every error except `TransferPending` also
+/// means the server no longer touches the client's RDMA buffer.
 #[derive(Debug, Error)]
 pub enum EngineError {
     #[error("engine {engine} does not serve {operation}")]
@@ -42,6 +43,12 @@ pub enum EngineError {
     StalePlacement { client: u64, current: u64 },
     #[error("temporarily unavailable: {0}")]
     Unavailable(String),
+    /// An RDMA transfer into the client's buffer may still be running after
+    /// this reply (it timed out, or the node that started it did not answer):
+    /// the client must not reuse or trust that buffer until it knows the
+    /// transfer ended.
+    #[error("RDMA transfer may still be running: {0}")]
+    TransferPending(String),
     #[error("engine I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("internal engine error: {0}")]
@@ -68,6 +75,7 @@ impl EngineError {
             Self::CacheFull => "cache-full",
             Self::StalePlacement { .. } => "stale-placement",
             Self::Unavailable(_) => "unavailable",
+            Self::TransferPending(_) => "transfer-pending",
             Self::Io(_) => "io",
             Self::Internal(_) => "internal",
         }
@@ -81,6 +89,7 @@ impl EngineError {
             | Self::InvalidConfig(message)
             | Self::InvalidRequest(message)
             | Self::Unavailable(message)
+            | Self::TransferPending(message)
             | Self::Internal(message) => message.clone(),
             Self::StalePlacement { client, current } => format!("{client} {current}"),
             other => other.to_string(),
@@ -106,6 +115,7 @@ impl EngineError {
                 }
             }
             "unavailable" => Self::Unavailable(message),
+            "transfer-pending" => Self::TransferPending(message),
             "io" => Self::Io(std::io::Error::other(message)),
             "internal" => Self::Internal(message),
             _ => Self::Internal(format!("{kind}: {message}")),
@@ -129,6 +139,7 @@ mod tests {
             EngineError::CacheFull,
             EngineError::StalePlacement { client: 3, current: 5 },
             EngineError::Unavailable("busy".into()),
+            EngineError::TransferPending("slow link".into()),
             EngineError::Internal("boom".into()),
         ];
         for error in cases {

@@ -25,6 +25,11 @@ use nixl_sys::{Agent, AgentConfig, Backend, MemType, OptArgs, Params, ThreadSync
 
 pub mod devices;
 mod mem;
+#[cfg(target_os = "linux")]
+mod uring;
+
+#[cfg(target_os = "linux")]
+pub use uring::ChunkReadTarget;
 
 use mem::HostBuffer;
 use std::collections::{HashMap, VecDeque};
@@ -566,6 +571,47 @@ impl NixlServer {
             index,
             len: 0,
         })
+    }
+
+    /// Number of chunks in the staging pool.
+    pub fn total_chunks(&self) -> usize {
+        self.staging.buffer.len() / self.staging.chunk_bytes
+    }
+
+    /// Reserves `count` chunks at once, for a caller that needs several
+    /// together (a whole value it writes in one piece): waiting for all of
+    /// them at once, instead of holding some while waiting for the rest,
+    /// keeps such callers from deadlocking each other on the pool.
+    pub async fn reserve_many(self: &Arc<Self>, count: usize, timeout: Duration) -> Result<Vec<StagingChunk>, NixlError> {
+        if count > self.total_chunks() {
+            return Err(NixlError::PoolExhausted);
+        }
+        let permits = u32::try_from(count).map_err(|_| NixlError::PoolExhausted)?;
+        let permit = tokio::time::timeout(timeout, self.staging.permits.acquire_many(permits))
+            .await
+            .map_err(|_| NixlError::PoolExhausted)?
+            .map_err(|_| NixlError::PoolExhausted)?;
+        permit.forget();
+        // Each permit stands for one free index, so the queue holds `count`.
+        let indices: Vec<usize> = {
+            let mut free = self.staging.free.lock();
+            (0..count).filter_map(|_| free.pop_front()).collect()
+        };
+        let chunks: Vec<StagingChunk> = indices
+            .into_iter()
+            .map(|index| StagingChunk {
+                server: Arc::clone(self),
+                index,
+                len: 0,
+            })
+            .collect();
+        if chunks.len() < count {
+            // Unreachable while permits and free indices stay paired; the
+            // chunks taken return themselves (and their permits) on drop.
+            self.staging.permits.add_permits(count - chunks.len());
+            return Err(NixlError::PoolExhausted);
+        }
+        Ok(chunks)
     }
 
     pub fn try_reserve(self: &Arc<Self>) -> Option<StagingChunk> {

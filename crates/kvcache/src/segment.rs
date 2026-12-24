@@ -17,6 +17,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::aligned::{AlignedBuf, BLOCK_SIZE, round_up};
 use crate::error::{KvError, KvResult};
@@ -91,6 +92,84 @@ fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
     }
 }
 
+/// Writes `bufs` back to back at `offset`, resuming after short writes.
+#[cfg(unix)]
+fn write_all_vectored_at(file: &File, bufs: &[&[u8]], offset: u64) -> std::io::Result<()> {
+    use std::io::IoSlice;
+    let total: usize = bufs.iter().map(|buf| buf.len()).sum();
+    let mut done = 0usize;
+    while done < total {
+        // Skip what is written, starting mid-buffer where a write stopped.
+        let mut skip = done;
+        let slices: Vec<IoSlice<'_>> = bufs
+            .iter()
+            .filter_map(|buf| {
+                if skip >= buf.len() {
+                    skip -= buf.len();
+                    return None;
+                }
+                let slice = IoSlice::new(&buf[skip..]);
+                skip = 0;
+                Some(slice)
+            })
+            .take(1024)
+            .collect();
+        let written = rustix::io::pwritev(file, &slices, offset + done as u64)?;
+        if written == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "segment write made no progress"));
+        }
+        done += written;
+    }
+    Ok(())
+}
+
+/// The value of an appended entry.
+#[derive(Debug, Clone, Copy)]
+pub enum EntryValue<'a> {
+    /// The value bytes, copied into an aligned buffer behind the header.
+    Bytes(&'a [u8]),
+    /// A value of `len` bytes with CRC32C `crc`, written straight from the
+    /// caller's memory: `pieces`, in order, hold the value followed by zero
+    /// padding up to the next block boundary. Every piece's address and
+    /// length are multiples of the block size, as `O_DIRECT` requires.
+    Pieces { len: u64, crc: u32, pieces: &'a [&'a [u8]] },
+}
+
+impl EntryValue<'_> {
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(value) => value.len() as u64,
+            Self::Pieces { len, .. } => *len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Refuses pieces that do not cover exactly the value and its padding,
+    /// or that are not block-aligned.
+    fn check(&self) -> KvResult<()> {
+        let Self::Pieces { len, pieces, .. } = self else {
+            return Ok(());
+        };
+        let covered: usize = pieces.iter().map(|piece| piece.len()).sum();
+        let expected = round_up(usize::try_from(*len).map_err(|_| KvError::Corrupt("value length".into()))?);
+        if covered != expected && !(*len == 0 && covered == 0) {
+            return Err(KvError::Corrupt(format!(
+                "value pieces hold {covered} bytes; a {len}-byte value needs {expected}"
+            )));
+        }
+        if pieces
+            .iter()
+            .any(|piece| !(piece.as_ptr() as usize).is_multiple_of(BLOCK_SIZE) || !piece.len().is_multiple_of(BLOCK_SIZE))
+        {
+            return Err(KvError::Corrupt("value pieces must be block-aligned".into()));
+        }
+        Ok(())
+    }
+}
+
 fn preallocate(file: &File, len: u64) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -110,7 +189,7 @@ fn preallocate(file: &File, len: u64) -> std::io::Result<()> {
 pub struct SegmentFile {
     id: SegmentId,
     path: PathBuf,
-    file: File,
+    file: Arc<File>,
 }
 
 impl SegmentFile {
@@ -119,8 +198,63 @@ impl SegmentFile {
         Ok(Self {
             id,
             path: path.to_owned(),
-            file,
+            file: Arc::new(file),
         })
+    }
+
+    /// The open file, for a reader that reads values itself (see
+    /// [`crate::ValueLocation`]); opened with `O_DIRECT` when the store uses
+    /// direct I/O.
+    pub fn file(&self) -> &Arc<File> {
+        &self.file
+    }
+
+    /// Byte offset in the file of the value of the entry at `offset`.
+    pub fn value_offset(offset: u64) -> u64 {
+        offset + BLOCK
+    }
+
+    /// Whether the entry at `offset` still holds data: `false` once eviction
+    /// punched it out. Filesystems that do not report holes count every
+    /// range as data.
+    pub fn holds_data(&self, offset: u64) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            match rustix::fs::seek(&*self.file, rustix::fs::SeekFrom::Data(offset)) {
+                Ok(data) => data == offset,
+                // No data at or after `offset`: the rest of the file is a hole.
+                Err(err) if err == rustix::io::Errno::NXIO => false,
+                Err(_) => true,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = offset;
+            true
+        }
+    }
+
+    /// Frees the blocks of `[offset, offset + len)` (whole blocks) without
+    /// changing the file's size or any other entry's offset. Readers of the
+    /// range then see zeros, which fail the entry's checksum. Returns
+    /// `false` where the filesystem cannot punch holes.
+    pub fn punch(&self, offset: u64, len: u64) -> KvResult<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            // Punching needs a writable descriptor; readers keep theirs.
+            let file = OpenOptions::new().write(true).open(&self.path)?;
+            let flags = rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE;
+            match rustix::fs::fallocate(&file, flags, offset, len) {
+                Ok(()) => Ok(true),
+                Err(err) if err == rustix::io::Errno::OPNOTSUPP => Ok(false),
+                Err(err) => Err(std::io::Error::from(err).into()),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(false)
+        }
     }
 
     pub fn id(&self) -> SegmentId {
@@ -243,21 +377,28 @@ impl SegmentWriter {
     /// Appends an entry; returns its offset, or `None` when the segment is
     /// full and must be sealed.
     pub fn append(&mut self, key: &str, value: &[u8], write_time_ms: u64) -> KvResult<Option<u64>> {
+        self.append_entry(key, EntryValue::Bytes(value), write_time_ms, false)
+    }
+
+    /// Appends an entry whose value is given as an [`EntryValue`]; returns
+    /// its offset, or `None` when the segment is full and must be sealed.
+    pub fn append_value(&mut self, key: &str, value: EntryValue<'_>, write_time_ms: u64) -> KvResult<Option<u64>> {
         self.append_entry(key, value, write_time_ms, false)
     }
 
     /// Appends a tombstone, a persisted delete of `key`; returns its offset,
     /// or `None` when the segment is full.
     pub fn append_tombstone(&mut self, key: &str, write_time_ms: u64) -> KvResult<Option<u64>> {
-        self.append_entry(key, &[], write_time_ms, true)
+        self.append_entry(key, EntryValue::Bytes(&[]), write_time_ms, true)
     }
 
-    fn append_entry(&mut self, key: &str, value: &[u8], write_time_ms: u64, tombstone: bool) -> KvResult<Option<u64>> {
+    fn append_entry(&mut self, key: &str, value: EntryValue<'_>, write_time_ms: u64, tombstone: bool) -> KvResult<Option<u64>> {
         if self.sealed {
             return Err(KvError::Sealed);
         }
         check_key(key)?;
-        let value_len = value.len() as u64;
+        value.check()?;
+        let value_len = value.len();
         if !Self::fits_empty(key, value_len, self.options.segment_bytes) {
             return Err(KvError::ValueTooLarge {
                 len: value_len,
@@ -270,15 +411,33 @@ impl SegmentWriter {
         let meta = EntryMeta {
             key: key.to_owned(),
             value_len,
-            value_crc: crc32c(value),
+            value_crc: match value {
+                EntryValue::Bytes(value) => crc32c(value),
+                EntryValue::Pieces { crc, .. } => crc,
+            },
             write_time_ms,
             tombstone,
         };
         let footprint = entry_footprint(value_len) as usize;
-        let mut buf = AlignedBuf::zeroed(footprint);
-        encode_entry_header(&meta, &mut buf[..BLOCK_SIZE]);
-        buf[BLOCK_SIZE..BLOCK_SIZE + value.len()].copy_from_slice(value);
-        write_all_at(&self.file, &buf, self.offset)?;
+        match value {
+            EntryValue::Bytes(value) => {
+                let mut buf = AlignedBuf::zeroed(footprint);
+                encode_entry_header(&meta, &mut buf[..BLOCK_SIZE]);
+                buf[BLOCK_SIZE..BLOCK_SIZE + value.len()].copy_from_slice(value);
+                write_all_at(&self.file, &buf, self.offset)?;
+            }
+            EntryValue::Pieces { pieces, .. } => {
+                let mut header = AlignedBuf::zeroed(BLOCK_SIZE);
+                encode_entry_header(&meta, &mut header);
+                let mut bufs: Vec<&[u8]> = Vec::with_capacity(pieces.len() + 1);
+                bufs.push(&header);
+                bufs.extend_from_slice(pieces);
+                #[cfg(unix)]
+                write_all_vectored_at(&self.file, &bufs, self.offset)?;
+                #[cfg(windows)]
+                write_all_at(&self.file, &bufs.concat(), self.offset)?;
+            }
+        }
 
         let offset = self.offset;
         self.offset += footprint as u64;

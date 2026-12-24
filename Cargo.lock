@@ -9755,6 +9755,7 @@ dependencies = [
  "chrono",
  "clap",
  "const-str",
+ "crc-fast",
  "datafusion",
  "ed25519-dalek 3.0.0",
  "faster-hex",
@@ -9855,6 +9856,7 @@ dependencies = [
  "rustfs-tls-runtime",
  "rustfs-tokio-tar",
  "rustfs-trusted-proxies",
+ "rustfs-uring",
  "rustfs-utils",
  "rustfs-zip",
  "rustix",
@@ -10617,6 +10619,7 @@ dependencies = [
  "memmap2",
  "nixl-sys",
  "parking_lot 0.13.0",
+ "rustfs-uring",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -11332,7 +11335,7 @@ dependencies = [
 [[package]]
 name = "rustfs-uring"
 version = "0.3.0"
-source = "git+https://github.com/rustfs/uring.git?rev=eb8fc160e71d804427de1e905f5c226d580f71bf#eb8fc160e71d804427de1e905f5c226d580f71bf"
+source = "git+https://github.com/datacrunch-research/rustfs-uring.git?rev=37f610737e4e76c6b20519d703e774f0703aacf2#37f610737e4e76c6b20519d703e774f0703aacf2"
 dependencies = [
  "io-uring",
  "libc",

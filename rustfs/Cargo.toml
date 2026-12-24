@@ -402,6 +402,9 @@ rustfs-mimalloc = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libsystemd.workspace = true
+# The kv-cache engine reads entries straight into RDMA-registered memory.
+crc-fast.workspace = true
+rustfs-uring = { git = "https://github.com/rustfs/uring.git", rev = "eb8fc160e71d804427de1e905f5c226d580f71bf" }
 rustfs-mimalloc = { workspace = true, features = ["no_thp"] }
 rustfs-mimalloc-sys = "0.7.3"
 
