@@ -53,6 +53,20 @@ jobs:
           sudo docker image prune --all --force
           df -h /
 
+      # The release profile builds the rustfs crate as one codegen unit with
+      # LTO, which needs more memory than the hosted arm64 runner's 16 GB:
+      # rustc was killed there. Swap lets the build finish, more slowly,
+      # without changing the binary.
+      - name: Add swap
+        run: |
+          sudo swapoff -a
+          sudo rm -f /swapfile /mnt/swapfile
+          sudo fallocate -l 24G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Checkout
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
 
