@@ -15,7 +15,8 @@
 //! The per-node store: one writer per drive, an in-memory index of every
 //! entry this node holds, rebuilt from segment files at open.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,6 +46,32 @@ impl StoreOptions {
             direct_io: self.direct_io,
             sync_on_seal: self.sync_on_seal,
         }
+    }
+}
+
+struct LruCandidate {
+    order: (u64, SegmentId, u64),
+    key: String,
+    location: Location,
+}
+
+impl PartialEq for LruCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+    }
+}
+
+impl Eq for LruCandidate {}
+
+impl PartialOrd for LruCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LruCandidate {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.order.cmp(&other.order)
     }
 }
 
@@ -806,7 +833,7 @@ impl KvStore {
         if over || policy.max_age_ms.is_some() {
             let idle_until = policy.max_age_ms.map(|max_age_ms| now_ms.saturating_sub(max_age_ms));
             let mut count = 0usize;
-            for (last_access_ms, key, location) in self.lru_entries(drive) {
+            for (last_access_ms, key, location) in self.lru_entries(drive, MAX_EVICTIONS_PER_DRIVE_PASS) {
                 let idle = idle_until.is_some_and(|until| last_access_ms <= until);
                 let pressed = over && used / total >= policy.watermarks.low;
                 if (!idle && !pressed) || count >= MAX_EVICTIONS_PER_DRIVE_PASS {
@@ -892,9 +919,14 @@ impl KvStore {
         Ok(())
     }
 
-    /// The live entries of `drive`'s sealed segments, least recently used
-    /// first (ties in write order).
-    fn lru_entries(&self, drive: u16) -> Vec<(u64, String, Location)> {
+    /// Up to `limit` live entries of `drive`'s sealed segments, least recently
+    /// used first (ties in write order). Bounded with a max-heap so eviction
+    /// passes allocate O(`limit`) memory instead of cloning every key on the
+    /// drive.
+    fn lru_entries(&self, drive: u16, limit: usize) -> Vec<(u64, String, Location)> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let state = &self.drives[usize::from(drive)];
         let sealed: HashSet<SegmentId> = state
             .segments
@@ -903,16 +935,39 @@ impl KvStore {
             .filter(|(_, info)| info.sealed)
             .map(|(id, _)| *id)
             .collect();
-        let mut entries = Vec::new();
+        if sealed.is_empty() {
+            return Vec::new();
+        }
+        let mut heap: BinaryHeap<LruCandidate> = BinaryHeap::with_capacity(limit);
         for shard in &self.index {
             for (key, location) in shard.read().iter() {
-                if location.drive == drive && sealed.contains(&location.segment.id()) {
-                    entries.push((location.last_access_ms(), key.clone(), location.clone()));
+                if location.drive != drive {
+                    continue;
                 }
+                let segment_id = location.segment.id();
+                if !sealed.contains(&segment_id) {
+                    continue;
+                }
+                let order = (location.last_access_ms(), segment_id, location.offset);
+                if heap.len() == limit {
+                    if let Some(newest) = heap.peek()
+                        && order >= newest.order
+                    {
+                        continue;
+                    }
+                    heap.pop();
+                }
+                heap.push(LruCandidate {
+                    order,
+                    key: key.clone(),
+                    location: location.clone(),
+                });
             }
         }
-        entries.sort_by_key(|(last_access_ms, _, location)| (*last_access_ms, location.segment.id(), location.offset));
-        entries
+        heap.into_sorted_vec()
+            .into_iter()
+            .map(|candidate| (candidate.order.0, candidate.key, candidate.location))
+            .collect()
     }
 
     /// When each segment was last used: the latest of its newest write and
@@ -2217,5 +2272,30 @@ mod tests {
             store.mark_down(drive, 50_000);
         }
         assert!(matches!(store.put(2, "none", b"n", 50_000), Err(KvError::DriveDown { drive: 2 })));
+    }
+
+    #[test]
+    fn lru_entries_returns_at_most_limit_oldest_entries_in_order() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let dirs = drives(root.path(), 1);
+        let (store, _) = open(&dirs);
+        // 6 segments x 5 entries = 30 entries; first 5 segments (25 entries) are sealed.
+        fill(&store, 6);
+        // Refresh two entries in segment 0 so they move past segment 1.
+        assert!(store.get("s0e1", 5_000).expect("get").is_some());
+        assert!(store.get("s0e3", 6_000).expect("get").is_some());
+
+        assert!(store.lru_entries(0, 0).is_empty());
+
+        let top5: Vec<String> = store.lru_entries(0, 5).into_iter().map(|(_, key, _)| key).collect();
+        assert_eq!(top5, ["s0e0", "s0e2", "s0e4", "s1e0", "s1e1"]);
+
+        let all_sealed = store.lru_entries(0, 100);
+        assert_eq!(all_sealed.len(), 25, "open segment entries are excluded");
+        assert!(all_sealed.windows(2).all(|pair| {
+            let a = (pair[0].0, pair[0].2.segment.id(), pair[0].2.offset);
+            let b = (pair[1].0, pair[1].2.segment.id(), pair[1].2.offset);
+            a <= b
+        }));
     }
 }
